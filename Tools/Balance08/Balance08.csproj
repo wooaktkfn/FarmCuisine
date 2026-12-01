@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <DefineConstants>CROP_ECONOMY_PROBE</DefineConstants><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>
+    <UnityManaged Condition="'$(UnityManaged)' == ''">C:/Program Files/Unity/Hub/Editor/6000.3.14f1/Editor/Data/Managed/UnityEngine</UnityManaged>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Assets/Farm/CropCombat*.cs" />
+    <Compile Include="../../Assets/Farm/CropRules.cs" />
+    <Compile Include="../../Assets/Farm/CropSpace.cs" />
+    <Compile Include="../../Assets/Farm/CropPlots.cs" />
+    <Compile Include="../../Assets/Farm/CropPolicy.cs" />
+    <Compile Include="../../Assets/Farm/CropTelemetry.cs" />
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(UnityManaged)/UnityEngine.CoreModule.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

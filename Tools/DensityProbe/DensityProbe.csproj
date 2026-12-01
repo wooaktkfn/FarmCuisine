@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <UnityManaged Condition="'$(UnityManaged)' == ''">C:/Program Files/Unity/Hub/Editor/6000.3.14f1/Editor/Data/Managed/UnityEngine</UnityManaged>
+    <CombatRoot Condition="'$(Baseline07)' == 'true'">../../Evidence/Baseline07</CombatRoot>
+    <CombatRoot Condition="'$(CombatRoot)' == ''">../../Assets/Farm</CombatRoot>
+    <DefineConstants Condition="'$(Baseline07)' == 'true'">$(DefineConstants);BASELINE07</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(CombatRoot)/CropCombat.cs" Link="CropCombat.cs" />
+    <Compile Include="$(CombatRoot)/CropSpace.cs" Link="CropSpace.cs" Condition="Exists('$(CombatRoot)/CropSpace.cs')" />
+    <Compile Include="../../Assets/Farm/CropRules.cs" Link="CropRules.cs" />
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(UnityManaged)/UnityEngine.CoreModule.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>
