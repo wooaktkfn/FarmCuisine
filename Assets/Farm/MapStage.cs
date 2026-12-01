@@ -8,7 +8,7 @@ namespace FarmCuisine
     public struct DirectInput
     {
         public Vector2 point, pan, drag;
-        public bool click, cancel;
+        public bool click, cancel, dragHeld;
         public float wheel;
         public KeyCode key;
 
@@ -22,6 +22,7 @@ namespace FarmCuisine
                 point=UnityEngine.Input.mousePosition,
                 click=UnityEngine.Input.GetMouseButtonDown(0),
                 cancel=UnityEngine.Input.GetMouseButtonDown(1),
+                dragHeld=UnityEngine.Input.GetMouseButton(2),
                 pan=new Vector2(Held(KeyCode.D,KeyCode.RightArrow)-Held(KeyCode.A,KeyCode.LeftArrow),
                                 Held(KeyCode.W,KeyCode.UpArrow)-Held(KeyCode.S,KeyCode.DownArrow)),
                 drag=UnityEngine.Input.GetMouseButton(2)?
@@ -34,7 +35,7 @@ namespace FarmCuisine
 
         static int Held(KeyCode a,KeyCode b)=>UnityEngine.Input.GetKey(a)||UnityEngine.Input.GetKey(b)?1:0;
         static readonly KeyCode[] Keys={KeyCode.Escape,KeyCode.Home,KeyCode.M,KeyCode.Space,KeyCode.Alpha1,
-                                       KeyCode.Alpha2,KeyCode.Alpha3,KeyCode.Alpha4,KeyCode.E,KeyCode.P,KeyCode.R,KeyCode.T,KeyCode.Q};
+                                       KeyCode.Alpha2,KeyCode.Alpha3,KeyCode.Alpha4,KeyCode.E,KeyCode.P,KeyCode.R,KeyCode.T,KeyCode.Q,KeyCode.F};
     }
 
     public abstract class MapStage : MonoBehaviour
@@ -50,11 +51,16 @@ namespace FarmCuisine
         protected static readonly Color Gold=new Color32(153,76,48,255);
         readonly Dictionary<string,Rect> targets=new();
         readonly List<Rect> panels=new();
-        readonly List<(string id,Rect rect,Action handler,bool enabled)> controls=new();
-        GUIStyle major,normal,small,button;
+        readonly List<(string id,Rect rect,Action handler,bool enabled,string hint)> controls=new();
+        int routingFrame=-1;
+        Rect routedArea;
+        bool routingOnly,dragHeld,dragBlocked;
+        string hoveredControl,pressedControl;
+        float hoveredAt,pressedAt;
+        GUIStyle major,normal,small,button,number,paragraph;
         Font korean;
         int mapWidth,mapHeight,viewWidth,viewHeight;
-        bool overview,hasUi;
+        bool overview;
         int previousWidth;
         Vector2 overviewCenter,viewCenter,pointer;
         PixelPerfectCamera pixels;
@@ -71,6 +77,19 @@ namespace FarmCuisine
         protected virtual void WorldClicked(string id) {}
         protected virtual bool CancelMode()=>false;
         protected virtual bool ModalControl(string id)=>false;
+        protected virtual void DrawInterface(){}
+        protected virtual bool TargetWorld(Vector2 world)=>false;
+        protected virtual void NavigationChanged(){}
+        protected virtual bool ShowWorldTargetHover=>true;
+        protected virtual bool DismissInterface()=>false;
+        protected bool Painting=>!routingOnly;
+        protected Vector2 InterfacePointer=>ScreenToUi(pointer);
+        protected bool IsOverInterface(Vector2 point)=>OverUi(point);
+        protected bool InterfacePointInWorld(Vector2 point)=>InWorld(UiToScreen(point));
+        protected Vector2? WorldPointer=>!overview && !ModalInput && InWorld(pointer) && !OverUi(InterfacePointer)
+            ?ScreenToWorld(pointer):null;
+        bool InScreen(Vector2 at)=>new Rect(0,0,Screen.width,Screen.height).Contains(at);
+        bool InWorld(Vector2 at)=>InScreen(at) && WorldViewport.Contains(at);
         public IReadOnlyDictionary<string,Rect> Targets=>targets;
 
         protected void Initialize(string ground,Vector2 center,int cameraWidth=0)
@@ -115,6 +134,7 @@ namespace FarmCuisine
 
         public bool TryControl(string id,out Vector2 screen)
         {
+            RefreshRouting();
             foreach(var h in controls)
                 if(h.id==id){screen=UiToScreen(h.rect.center);return true;}
             screen=default;
@@ -125,7 +145,8 @@ namespace FarmCuisine
         {
             if(!targets.TryGetValue(id,out var area)){screen=default;return false;}
             screen=WorldToScreen(area.center);
-            return WorldViewport.Contains(screen) && !OverUi(ScreenToUi(screen));
+            RefreshRouting();
+            return !ModalInput && InWorld(screen) && !OverUi(ScreenToUi(screen));
         }
 
         protected void Pick(string id,Vector2 anchor,Vector2 size)=>targets.Add(id,new Rect(anchor-size*.5f,size));
@@ -160,62 +181,116 @@ namespace FarmCuisine
 
         bool OverUi(Vector2 point)=>panels.Exists(rect=>rect.Contains(point));
 
+        void RefreshRouting()
+        {
+            if(routingFrame==Time.frameCount && routedArea==Screen.safeArea)return;
+            controls.Clear();
+            panels.Clear();
+            routingOnly=true;
+            try
+            {
+                DrawInterface();
+                DrawTooltip();
+            }
+            finally{routingOnly=false;}
+            StampRouting();
+        }
+
+        void StampRouting()
+        {
+            routingFrame=Time.frameCount;
+            routedArea=Screen.safeArea;
+        }
+
+        void TrackPointer(Vector2 ui)
+        {
+            string id=null;
+            for(int i=controls.Count-1;i>=0;i--)
+            {
+                if(!controls[i].rect.Contains(ui))continue;
+                id=controls[i].id;
+                break;
+            }
+            if(id==hoveredControl)return;
+            hoveredControl=id;
+            hoveredAt=Time.time;
+        }
+
         protected void PollControls()
         {
             var input=DirectInput.Read();
             pointer=input.point;
-            var ui=ScreenToUi(pointer);
+            Vector2 ui=InterfacePointer;
+            bool holding=input.dragHeld || input.drag!=Vector2.zero;
+            if(input.click || input.cancel || input.wheel!=0 || holding&&!dragHeld || routedArea!=Screen.safeArea)
+                RefreshRouting();
+            TrackPointer(ui);
+            if(holding && !dragHeld)dragBlocked=!InWorld(pointer) || OverUi(ui) || ModalInput || overview;
+            dragHeld=holding;
             if(input.cancel || input.key==KeyCode.Escape)
             {
-                if(overview)ToggleOverview();
-                else if(CancelMode()){}
+                if(input.key!=KeyCode.Escape && (!InScreen(pointer) || !InWorld(pointer) && !OverUi(ui)))return;
+                routingFrame=-1;
+                if(CancelMode() || DismissInterface())return;
+                if(overview)ToggleMap();
+                else if(ModalInput)return;
                 else if(Selected!=null)SetSelection(null);
-                else if(!input.cancel && !ModalInput)ExitRequested();
+                else if(!input.cancel)ExitRequested();
                 return;
             }
-            if(input.click && hasUi)
+            if(input.click)
             {
+                routingFrame=-1;
+                if(!InScreen(pointer)){Debug.Log("POINTER route=outside");return;}
                 for(int i=controls.Count-1;i>=0;i--)
                 {
                     var h=controls[i];
                     if(!h.rect.Contains(ui))continue;
                     Debug.Log($"POINTER route=ui id={h.id} enabled={h.enabled}");
-                    if(h.enabled && (!ModalInput || ModalControl(h.id)))h.handler();
+                    if(h.enabled)
+                    {
+                        pressedControl=h.id;
+                        pressedAt=Time.time;
+                        h.handler();
+                    }
                     return;
                 }
-                if(OverUi(ui)){Debug.Log("POINTER route=blocked-ui");return;}
                 if(ModalInput){Debug.Log("POINTER route=blocked-modal");return;}
-                if(!WorldViewport.Contains(pointer)){Debug.Log("POINTER route=letterbox");return;}
+                if(OverUi(ui)){Debug.Log("POINTER route=blocked-ui");return;}
+                if(!InWorld(pointer)){Debug.Log("POINTER route=letterbox");return;}
                 var world=ScreenToWorld(pointer);
                 if(overview)
                 {
-                    ToggleOverview();
+                    ToggleMap();
                     PlaceCamera(world);
                     Debug.Log($"POINTER route=overview camera={CameraPosition}");
+                    return;
+                }
+                if(TargetWorld(world))
+                {
+                    Debug.Log($"POINTER route=targeting world={world}");
                     return;
                 }
                 var id=Hit(world);
                 Debug.Log($"POINTER route=world target={id??"none"} world={world}");
                 SetSelection(id);
                 WorldClicked(id);
-            }
-            if(ModalInput){if(input.key!=KeyCode.None)Shortcut(input.key);return;}
-            if(input.key==KeyCode.M)
-            {
-                ToggleOverview();
                 return;
             }
-            if(input.key==KeyCode.Home)
+            if(input.key!=KeyCode.None)
             {
-                if(overview)ToggleOverview();
-                SetView(HomeWidth,HomePosition,"home");
-                Debug.Log($"CAM_HOME {CameraPosition}");
+                routingFrame=-1;
+                if(ModalInput){Shortcut(input.key);return;}
+                if(input.key==KeyCode.M){ToggleMap();return;}
+                if(input.key==KeyCode.Home){ReturnHome();return;}
+                if(!overview)Shortcut(input.key);
                 return;
             }
+            if(ModalInput || overview)return;
             if(input.wheel!=0)
             {
                 if(OverUi(ui)){Debug.Log("WHEEL route=blocked-ui");return;}
-                if(!WorldViewport.Contains(pointer) || overview)return;
+                if(!InWorld(pointer))return;
                 int direction=input.wheel>0?-1:1;
                 int index=Array.IndexOf(ZoomWidths,viewWidth);
                 int next=ZoomWidths[Mathf.Clamp(index+direction,0,ZoomWidths.Length-1)];
@@ -230,13 +305,27 @@ namespace FarmCuisine
                 SetView(next,nextCenter,"wheel");
                 return;
             }
-            if(!overview && (input.pan!=Vector2.zero || input.drag!=Vector2.zero))
-            {
-                // Keep an unsnapped center so low speeds don't get lost to pixel rounding.
-                Vector2 delta=input.pan.normalized*(13f*Time.deltaTime)-input.drag/(CozyArt.Ppu*PixelScale);
-                if(input.drag==Vector2.zero || !OverUi(ui))PlaceCamera(viewCenter+delta);
-            }
-            if(!overview && input.key!=KeyCode.None)Shortcut(input.key);
+            bool dragAllowed=holding && !dragBlocked && InWorld(pointer) && !OverUi(ui);
+            if(input.drag!=Vector2.zero && !dragAllowed)Debug.Log("DRAG route=blocked-ui");
+            Vector2 delta=input.pan.normalized*(13f*Time.deltaTime);
+            if(dragAllowed)delta-=input.drag/(CozyArt.Ppu*PixelScale);
+            if(delta!=Vector2.zero)PlaceCamera(viewCenter+delta);
+        }
+
+        protected void ToggleMap()
+        {
+            DismissInterface();
+            NavigationChanged();
+            ToggleOverview();
+        }
+
+        protected void ReturnHome()
+        {
+            DismissInterface();
+            NavigationChanged();
+            if(overview)ToggleOverview();
+            SetView(HomeWidth,HomePosition,"home");
+            Debug.Log($"CAM_HOME {CameraPosition}");
         }
 
         void ToggleOverview()
@@ -266,18 +355,6 @@ namespace FarmCuisine
             viewCenter=new Vector2(Mathf.Clamp(at.x,-limit.x,limit.x),Mathf.Clamp(at.y,-limit.y,limit.y));
             Vector2 p=CozyArt.Snap(viewCenter);
             sceneCamera.transform.position=new Vector3(p.x,p.y,-10);
-        }
-
-        protected bool InvokeHud(string id)
-        {
-            foreach(var h in controls)
-                if(h.id==id)
-                {
-                    Debug.Log($"KEY route=ui id={id} enabled={h.enabled}");
-                    if(h.enabled && (!ModalInput || ModalControl(h.id)))h.handler();
-                    return h.enabled;
-                }
-            return false;
         }
 
         protected SpriteRenderer CreateView(string name)
@@ -327,29 +404,57 @@ namespace FarmCuisine
                 normal=new GUIStyle(GUI.skin.label){font=korean,fontSize=16,wordWrap=false};
                 small=new GUIStyle(GUI.skin.label){font=korean,fontSize=13,fontStyle=FontStyle.Bold,wordWrap=false};
                 button=new GUIStyle(small){alignment=TextAnchor.MiddleCenter};
+                number=new GUIStyle(major){fontSize=20};
+                paragraph=new GUIStyle(small){wordWrap=true,fontStyle=FontStyle.Normal};
             }
-            if(Event.current.type!=EventType.Repaint)return;
-            controls.Clear();panels.Clear();hasUi=true;
-            if(overview || ModalInput)return;
-            if(Selected!=null)OutlineTarget(Selected,new Color32(232,165,68,255));
-            if(WorldViewport.Contains(pointer))
+            if(!overview && !ModalInput && ShowWorldTargetHover)
             {
-                var hover=Hit(ScreenToWorld(pointer));
+                if(Selected!=null)OutlineTarget(Selected,new Color32(232,165,68,255));
+                string hover=hoveredControl!=null && targets.ContainsKey(hoveredControl)?hoveredControl:
+                    WorldPointer is Vector2 world?Hit(world):null;
                 if(hover!=null && hover!=Selected)OutlineTarget(hover,new Color32(255,237,173,192));
             }
+            controls.Clear();
+            panels.Clear();
         }
 
         protected void EndUi()
         {
-            if(CropCapture.Active && Event.current.type==EventType.Repaint && hasUi)
+            DrawTooltip();
+            StampRouting();
+            if(CropCapture.Active)
             {
-                var at=ScreenToUi(pointer);
+                var at=InterfacePointer;
                 ColorRect(at.x-1,at.y-1,8,3,Ink);
                 ColorRect(at.x-1,at.y-1,3,8,Ink);
                 ColorRect(at.x,at.y,6,1,Color.white);
                 ColorRect(at.x,at.y,1,6,Color.white);
             }
             GUI.matrix=savedMatrix;
+        }
+
+        void DrawTooltip()
+        {
+            if(hoveredControl==null || Time.time-hoveredAt<.42f)return;
+            foreach(var h in controls)
+            {
+                if(h.id!=hoveredControl || string.IsNullOrEmpty(h.hint) || !h.rect.Contains(InterfacePointer))continue;
+                const int width=260,height=58;
+                float x=Mathf.Clamp(h.rect.x,12,948-width);
+                float y=h.rect.y>=80?h.rect.y-height-5:h.rect.yMax+5;
+                if(h.rect.y>=420)
+                {
+                    x=354;
+                    y=66;
+                    // Leave the warning and any open forecast or crop details visible.
+                    while(y<238 && panels.Exists(panel=>panel.Overlaps(new Rect(x,y,width,height))))y+=59;
+                    if(y>=238)return;
+                }
+                else if(h.rect.y<125 && h.rect.x>700)y=143;
+                Card(x,y,width,height);
+                Paragraph(x+9,y+5,width-18,height-10,h.hint);
+                break;
+            }
         }
 
         void OutlineTarget(string id,Color color)
@@ -371,12 +476,12 @@ namespace FarmCuisine
 
         protected void BlockUi(float x,float y,float w,float h)
         {
-            if(Event.current.type==EventType.Repaint)panels.Add(new Rect(x,y,w,h));
+            panels.Add(new Rect(x,y,w,h));
         }
 
         protected void ColorRect(float x,float y,float w,float h,Color color)
         {
-            if(w<=0 || h<=0)return;
+            if(routingOnly || w<=0 || h<=0)return;
             var old=GUI.color;GUI.color=color;
             GUI.DrawTexture(new Rect(x,y,w,h),Texture2D.whiteTexture);
             GUI.color=old;
@@ -385,43 +490,60 @@ namespace FarmCuisine
         protected void Card(float x,float y,float w,float h)
         {
             BlockUi(x,y,w,h);
-            ColorRect(x+3,y+4,w,h,new Color(.16f,.23f,.23f,.55f));
-            ColorRect(x,y,w,h,Ink);
-            ColorRect(x+2,y+2,w-4,h-4,Cream);
+            ColorRect(x+2,y+3,w,h,new Color(.18f,.16f,.10f,.48f));
+            ColorRect(x,y,w,h,new Color32(74,61,43,255));
+            ColorRect(x+1,y+1,w-2,h-2,new Color32(195,160,104,255));
+            ColorRect(x+2,y+2,w-4,h-4,new Color32(247,231,193,255));
+            ColorRect(x+3,y+3,w-6,1,new Color32(255,248,220,255));
+        }
+
+        protected void Paragraph(float x,float y,float w,float h,string value,Color? shade=null)
+        {
+            if(routingOnly || string.IsNullOrEmpty(value))return;
+            paragraph.normal.textColor=shade??Ink;
+            GUI.Label(new Rect(x,y,w,h),value,paragraph);
         }
 
         protected void Label(float x,float y,float w,string s,int level=1,Color? c=null)
         {
-            if(string.IsNullOrEmpty(s))return;
-            var style=level==0?small:level==2?major:normal;
+            if(routingOnly || string.IsNullOrEmpty(s))return;
+            var style=level switch{0=>small,2=>major,3=>number,_=>normal};
             style.normal.textColor=c??Ink;
             var text=new GUIContent(s);
             int font=style.fontSize;
-            var usable=Mathf.Min(w,945-x);
+            var usable=Mathf.Min(w,948-x);
             if(usable<=0)return;
             var measured=style.CalcSize(text);
-            if(measured.x>usable)style.fontSize=Mathf.Max(10,Mathf.FloorToInt(font*(usable-5)/measured.x));
-            GUI.Label(new Rect(x,y,usable,Mathf.Min(32,530-y)),text,style);
+            if(measured.x>usable)style.fontSize=Mathf.Max(12,Mathf.FloorToInt(font*(usable-5)/measured.x));
+            GUI.Label(new Rect(x,y,usable,Mathf.Min(40,539-y)),text,style);
             style.fontSize=font;
         }
 
         protected void ActionButton(string id,float x,float y,float w,float h,string label,Action handler,
-                                    bool enabled=true,bool active=false)
+                                    bool enabled=true,bool active=false,string hint=null,bool tile=false)
         {
             var rect=new Rect(x,y,w,h);
-            if(Event.current.type==EventType.Repaint)
+            if(!ModalInput || ModalControl(id))
             {
-                controls.Add((id,rect,handler,enabled));panels.Add(rect);
+                controls.Add((id,rect,handler,enabled,hint));
+                panels.Add(rect);
             }
-            var hover=enabled && rect.Contains(ScreenToUi(pointer));
-            ColorRect(x,y,w,h,!enabled?new Color32(160,159,133,255):active?Gold:hover?new Color32(79,130,92,255):Green);
-            button.normal.textColor=Cream;
+            if(routingOnly)return;
+            bool hover=(!ModalInput || ModalControl(id)) && rect.Contains(InterfacePointer);
+            bool pressed=id==pressedControl && Time.time-pressedAt<.13f;
+            var edge=active?new Color32(153,101,40,255):new Color32(79,78,55,255);
+            Color fill=tile
+                ?!enabled?new Color32(220,207,178,255):active?new Color32(250,222,158,255):hover?new Color32(255,241,201,255):new Color32(236,221,186,255)
+                :!enabled?new Color32(218,205,172,255):active?new Color32(133,81,37,255):pressed?new Color32(35,66,52,255):
+                    hover?new Color32(76,128,87,255):new Color32(47,95,68,255);
+            ColorRect(x,y,w,h,edge);
+            ColorRect(x+1,y+1,w-2,h-2,fill);
+            ColorRect(x+2,y+2,w-4,1,new Color(1,1,.75f,pressed?.04f:active?.52f:.23f));
+            if(tile && pressed)ColorRect(x+2,y+h-3,w-4,1,edge);
+            if(string.IsNullOrEmpty(label))return;
+            button.normal.textColor=tile || !enabled?Ink:Cream;
             var content=new GUIContent(label);
-            int baseSize=button.fontSize;
-            float measure=button.CalcSize(content).x;
-            if(measure>w-4)button.fontSize=Mathf.Max(10,Mathf.FloorToInt(baseSize*(w-6)/measure));
             GUI.Label(rect,content,button);
-            button.fontSize=baseSize;
         }
 
         protected Vector2 WorldHud(Vector2 at)=>ScreenToUi(WorldToScreen(at));

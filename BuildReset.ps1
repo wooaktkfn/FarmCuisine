@@ -1,4 +1,4 @@
-param([string]$Log='build-crop09.log')
+param([string]$Log='build-crop10.log')
 $u='C:/Program Files/Unity/Hub/Editor/6000.3.14f1/Editor/Unity.exe'
 $proj=$PSScriptRoot
 $job=Start-Process -FilePath $u -ArgumentList @('-batchmode','-quit','-projectPath',('"{0}"' -f $proj),'-executeMethod','PreproductionBuild.Build','-logFile',('"{0}/{1}"' -f $proj,$Log)) -Wait -PassThru -WindowStyle Hidden

@@ -31,10 +31,11 @@ namespace FarmCuisine
             Debug.Log($"UNLOCK match={MatchNumber} wave={wave} active={Plots.ActiveCount} from={old} t={Combat.Time:F2}");
         }
 
-        void SelectBed(int i)
+        void ActivateBed(int i)
         {
-            if(Picked!=i)seedMode=-1;
+            CancelWardTargeting("bed");
             SetSelection("bed"+i);
+            WorldClicked("bed"+i);
         }
 
         bool CancelManagement()
@@ -81,6 +82,7 @@ namespace FarmCuisine
             int i=Picked;
             if(State!=Phase.Battle || Paused)return;
             if(i<0 || Plots.Cells[i].Kind<0){Reject("심은 밭을 선택한 뒤 작물을 바꿀 수 있습니다.");return;}
+            CancelWardTargeting("replace");
             seedMode=-1;
             replacementBed=i;
             replacementKind=-1;
@@ -113,16 +115,17 @@ namespace FarmCuisine
             capWaiting[i]=false;
             lastGrow[i]=Combat.Time;
             string queued=Plots.Cells[i].Paused?"생산 정지 유지":"새 생산 시작";
-            notice=$"{Rules.crops[k].name} 씨앗으로 교체 · {queued}";
+            notice=$"{Rules.crops[k].name} {Tiers[receipt.NewTier]}으로 교체 · {queued}";
             effects.Ability("replace",Bed(i),Bed(i));
             Audio.Play("replace",Bed(i));
-            Debug.Log($"REPLACE match={MatchNumber} slot={i} from={receipt.PreviousKind} tier={receipt.PreviousTier+1} crop={k} cost={receipt.Cost} refund={receipt.Refund} net={receipt.Net} progress={receipt.LostProgress:F5} waiting={receipt.WasWaiting} leaf={Plots.Leaf} t={Combat.Time:F2}");
+            Debug.Log($"REPLACE match={MatchNumber} slot={i} from={receipt.PreviousKind} tier={receipt.PreviousTier+1} crop={k} new_tier={receipt.NewTier+1} cost={receipt.Cost} refund={receipt.Refund} net={receipt.Net} progress={receipt.LostProgress:F5} waiting={receipt.WasWaiting} leaf={Plots.Leaf} t={Combat.Time:F2}");
         }
 
         void ToggleProduction()
         {
             int i=Picked;
             if(State!=Phase.Battle || Paused)return;
+            CancelWardTargeting("production");
             if(!Plots.TogglePause(i)){Reject("생산 중인 밭을 선택하세요.");return;}
             var cell=Plots.Cells[i];
             notice=$"{i+1}번 밭 생산 {(cell.Paused?"정지":"재개")} · 진행률 유지";
@@ -135,6 +138,7 @@ namespace FarmCuisine
         {
             int i=Picked;
             if(State!=Phase.Battle || Paused)return;
+            CancelWardTargeting("priority");
             if(!Plots.TogglePriority(i)){Reject("심은 밭을 선택하세요.");return;}
             var cell=Plots.Cells[i];
             notice=$"{i+1}번 밭 · {(cell.Priority?"우선 출격":"일반 출격")}";

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
 using FarmCuisine;
+using UnityEngine;
 
 var culture=CultureInfo.InvariantCulture;
 CultureInfo.CurrentCulture=culture;
@@ -16,6 +17,8 @@ var ruleSha=Convert.ToHexString(SHA256.HashData(ruleBytes)).ToLowerInvariant();
 using var ruleReader=new StreamReader(new MemoryStream(ruleBytes));
 var rules=JsonSerializer.Deserialize<CropRules>(ruleReader.ReadToEnd(),options);
 var policies=args.Length>2?args[2].Split(','):new[]{"wide","line","rush","focus","adapt","carrot","wheat","empty"};
+if(policies.Any(IsWardTrial)) VerifyWardTransactions(rules);
+VerifyGroupPressure(rules);
 var results=new List<object>();
 using var raw=args.Length>3?File.CreateText(args[3]):null;
 int match=0;
@@ -24,7 +27,8 @@ for(int variant=0;variant<(name=="empty"?1:3);variant++)
 {
     var plots=new CropPlots(rules);
     plots.Start();
-    var policy=new CropPolicy(name=="adapt-emergency"?"adapt":name,variant);
+    bool wardTrial=IsWardTrial(name);
+    var policy=new CropPolicy(wardTrial?"wide":name=="adapt-emergency"?"adapt":name,variant);
     var investments=new List<object>();
     var samples=new List<object>();
     var clock=new List<double>();
@@ -34,6 +38,8 @@ for(int variant=0;variant<(name=="empty"?1:3);variant++)
     var ends=new double[rules.waves.Length];
     int produced=0,waiting=0;
     double firstDeploy=-1,next=variant*.04,firstMature=-1,emergencyAt=275;
+    double wardObservedAt=-1, wardDecisionAt=-1;
+    int wardWarning=0, wardLeaf=0;
     CropCombat combat=null;
     CropTelemetry telemetry=null;
     combat=new CropCombat(rules,cue=>{
@@ -93,6 +99,22 @@ for(int variant=0;variant<(name=="empty"?1:3);variant++)
                 break;
             }
         }
+        if(wardTrial && wardDecisionAt<0 && combat.TryGetBossWarning(out var warning))
+        {
+            if(wardWarning!=warning.ActionId)
+            {
+                wardObservedAt=combat.Time;
+                wardWarning=warning.ActionId;
+            }
+            if(combat.Time-wardObservedAt>=.8 && warning.Duration>.1f && plots.Leaf>=rules.wardCost)
+            {
+                wardDecisionAt=combat.Time;
+                wardLeaf=plots.Leaf;
+                var aim=name=="ward-miss"?new Vector2(-9,CropCombat.LaneY):warning.At;
+                if(name!="ward-none" && !combat.TryPlaceWard(aim,plots))
+                    throw new InvalidOperationException("A matched tactical decision did not deploy.");
+            }
+        }
         combat.Tick(1f/60);
         if(!combat.Won && !combat.Lost)
             plots.Tick(1f/60,(i,type,tier)=>{
@@ -120,10 +142,66 @@ for(int variant=0;variant<(name=="empty"?1:3);variant++)
         earned=plots.Earned,spent=plots.Spent,refunded=plots.Refunded,leaf=plots.Leaf,produced,waiting,
         peak=combat.PeakAllies,mean=Math.Round(combat.MeanAllies,2),firstDeploy=Math.Round(firstDeploy,2),
         firstContact=Math.Round(combat.FirstContact,2),firstMature=Math.Round(firstMature,2),regions,
-        longestOrderGap=Math.Round(idle,2),longestQuietWaveGap=Math.Round(quiet,2),starts,ends, investments,samples,cueCounts});
+        longestOrderGap=Math.Round(idle,2),longestQuietWaveGap=Math.Round(quiet,2),starts,ends, investments,samples,cueCounts,
+        ward=new{used=combat.WardUses,prevented=combat.WardPrevented,decision=wardDecisionAt,warning=wardWarning,leaf=wardLeaf}});
     Console.WriteLine($"{name,-7} {variant} {status,-7} t={combat.Time:F2} hp={combat.Hp:F0} kills={combat.Kills} leaf={plots.Leaf} idle={idle:F1} quiet={quiet:F1} ops={string.Join("/",regions)} layout={layout}");
 }
 if(args.Length>1)
 {
     File.WriteAllText(args[1],JsonSerializer.Serialize(results,options));
+}
+
+static void VerifyWardTransactions(CropRules rules)
+{
+    var plots=new CropPlots(rules);
+    var cues=new List<BattleCue>();
+    var combat=new CropCombat(rules,cue=>cues.Add(cue));
+    var at=new Vector2(0,CropCombat.LaneY);
+    Check(!combat.TryPlaceWard(at,plots),"Preparation cannot spend or enter cooldown.");
+    plots.Start();
+    Check(!combat.TryPlaceWard(new Vector2(float.NaN,at.y),plots) &&
+        !combat.TryPlaceWard(new Vector2(at.x,at.y+combat.Depth+1),plots) &&
+        plots.Leaf==rules.initial && combat.WardCooldownRemaining==0,"Invalid targets are atomic.");
+    Check(combat.TryPlaceWard(at,plots) && !combat.TryPlaceWard(at,plots) &&
+        plots.Leaf==rules.initial-rules.wardCost && combat.WardUses==1,"One cast debits once.");
+    for(int step=0;step<60*(rules.wardDuration+.1f);step++)combat.Tick(1f/60);
+    var cast=cues.Single(c=>c.Key=="ward_start");
+    var ended=cues.Single(c=>c.Key=="ward_end");
+    Check(cast.ActionId==ended.ActionId && combat.WardRemaining==0 &&
+        combat.WardCooldownRemaining>0 && !combat.TryPlaceWard(at,plots),"Expiry preserves cooldown.");
+    combat.Reset();
+    plots.Reset();
+    Check(combat.WardRemaining==0 && combat.WardCooldownRemaining==0 && combat.WardUses==0 &&
+        combat.WardPrevented==0 && plots.Leaf==0,"Reset clears ward, cooldown and spending.");
+    plots.Start();
+    for(int i=0;i<plots.ActiveCount && plots.Leaf>=rules.wardCost;i++)plots.Plant(i,0);
+    int remaining=plots.Leaf;
+    Check(remaining<rules.wardCost && !combat.TryPlaceWard(at,plots) &&
+        plots.Leaf==remaining && combat.WardCooldownRemaining==0,"Insufficient leaves do not advance cooldown.");
+    plots.Finish();
+    Check(!combat.TryPlaceWard(at,plots),"Ended production cannot buy tactical support.");
+}
+
+static bool IsWardTrial(string name)=>name is "ward" or "ward-good" or "ward-none" or "ward-miss";
+
+static void VerifyGroupPressure(CropRules source)
+{
+    var wave=new CropWave{at=0,name="Pressure",groups=new[]{
+        new CropGroup{enemy=3,count=1,offset=0,attackScale=1.35f,splashRadius=1.4f},
+        new CropGroup{enemy=3,count=1,offset=1}
+    }};
+    var combat=new CropCombat(new CropRules{baseHP=source.baseHP,enemies=source.enemies,waves=new[]{wave}},null);
+    combat.Tick(1f/60);
+    Check(combat.Pawns.Count==1 && Math.Abs(combat.Pawns[0].Damage-source.enemies[3].damage*1.35f)<.001 &&
+        combat.Pawns[0].Splash==1.4f,
+        "Only a configured enemy group receives its late-wave pressure.");
+    combat.Tick(1);
+    Check(combat.Pawns.Count==2 && combat.Pawns[1].Damage==source.enemies[3].damage &&
+        combat.Pawns[1].Splash==source.enemies[3].splash,
+        "A neighboring group of the same enemy uses ordinary pressure.");
+}
+
+static void Check(bool condition,string reason)
+{
+    if(!condition)throw new InvalidOperationException(reason);
 }

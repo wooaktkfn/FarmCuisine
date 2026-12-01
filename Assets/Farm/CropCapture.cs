@@ -24,6 +24,9 @@ namespace FarmCuisine
         int pending=-1,pendingCell=-1, resetAt=-1;
         CropPolicy policy;
         int orderStep,confirmFrame;
+        int wardTestFrame=-1;
+        Vector2 wardTestTarget,dragStartCamera;
+        bool wardTestDone;
         readonly List<float> frameTimes=new();
         public static int DiagnosticCount {get;}=ReadDiagnosticCount();
         static int ReadDiagnosticCount()
@@ -139,6 +142,13 @@ namespace FarmCuisine
             if(mode=="camera")
             {
                 if(frame==95)Hud("pause");
+                if(frame==103)Click(UiPoint(75,276));
+                if(frame==111)Key(KeyCode.F);
+                if(frame==112)Debug.Log($"CAPTURE_UI pause retained={stage.Paused} leaf={stage.Plots.Leaf} selected={stage.SelectedCell}");
+                if(frame==116)Hud("volMute");
+                if(frame==117)Debug.Log($"CAPTURE_UI audio-muted={stage.Audio.Muted}");
+                if(frame==121)Hud("volMute");
+                if(frame==122)Debug.Log($"CAPTURE_UI audio-restored={!stage.Audio.Muted}");
                 if(frame==145)Hud("resume");
                 if(frame>=160 && frame<219)Pan(Vector2.right);
                 if(frame==242)Key(KeyCode.Home);
@@ -146,12 +156,13 @@ namespace FarmCuisine
                 if(frame==285 && Target("bed0"))Click(pointer);
                 if(frame==310)Key(KeyCode.Home);
                 if(frame==330)SetWheel(1);
+                if(frame==340 && Target("bed0"))Click(pointer);
                 if(frame==360)Key(KeyCode.Home);
                 if(frame==382 && Screen.width!=1920)Key(KeyCode.M);
                 if(frame==390 && Screen.width!=1920)Click(new Vector2(8,Screen.height*.48f));
                 if(frame==400 && Screen.width!=1920)Key(KeyCode.M);
-                if(frame==410)Click(new Vector2(Screen.width*.468f,Screen.height*.95f));
-                if(frame==422)Click(new Vector2(Screen.width*.48f,Screen.height*.53f));
+                if(frame==410)Click(UiPoint(15,529));
+                if(frame==422)Click(UiPoint(480,260));
                 if(frame==432)Key(KeyCode.Alpha1);
                 if(frame==453 && Target("bed0"))Click(pointer);
                 if(frame==471 && Target("bed1"))Click(pointer);
@@ -159,6 +170,46 @@ namespace FarmCuisine
                 if(frame==495)Key(KeyCode.E);
                 if(frame==501 && Target("bed6"))Click(pointer);
                 if(frame==507)Key(KeyCode.E);
+                if(frame==515)Hud("bed0");
+                if(frame==522)Key(KeyCode.T);
+                if(frame==530)Hud("production");
+                if(frame==538)Hud("priority");
+                if(frame==545){Hud("priority");Key(KeyCode.T);}
+                if(frame==546)Debug.Log($"CAPTURE_UI simultaneous selected={stage.SelectedCell} paused={stage.Plots.Cells[0].Paused} priority={stage.Plots.Cells[0].Priority}");
+                if(frame==550)Hud("replace");
+                if(frame==555)Hud("replace1");
+                if(frame==560)Key(KeyCode.Escape);
+                if(frame==568){if(stage.TryControl("bed0",out var plot))pointer=plot;SetWheel(1);}
+                if(frame==578)
+                {
+                    dragStartCamera=stage.CameraPosition;
+                    if(stage.TryControl("bed0",out var plot))pointer=plot;
+                    SetDrag(new Vector2(120,0));
+                }
+                if(frame==579){pointer=UiPoint(480,260);SetDrag(new Vector2(120,0));}
+                if(frame==580)Debug.Log($"CAPTURE_UI drag-crossing-stable={(dragStartCamera-stage.CameraPosition).sqrMagnitude<.0001f}");
+                if(frame==585)Key(KeyCode.F);
+                if(frame==590 && stage.TryControl("grow",out var disabledGrow))Click(disabledGrow);
+                if(frame==597)Key(KeyCode.Q);
+                if(frame>=606 && frame<650 && stage.TryControl("replace",out var tip))
+                    Input=new DirectInput{point=tip};
+                if(frame==658)Hud("map");
+                if(frame==669)Hud("home");
+                if(frame==675)Click(new Vector2(-20,Screen.height*.4f));
+            }
+
+            if(mode=="camera-resize")
+            {
+                if(frame==95)Screen.SetResolution(1600,900,FullScreenMode.Windowed);
+                if(frame>95 && frame<190 && Screen.width==1600 && armedAt<0)
+                {
+                    armedAt=frame;
+                    Hud("bed0");
+                    Debug.Log($"CAPTURE_RESIZE_REQUEST width={Screen.width} height={Screen.height} scale={stage.PixelScale}");
+                }
+                if(armedAt>=0 && frame==armedAt+1)
+                    Debug.Log($"CAPTURE_RESIZE_RESULT selected={stage.SelectedCell} width={Screen.width} height={Screen.height}");
+                if(frame==200)Key(KeyCode.Alpha2);
             }
 
             if(mode=="close")
@@ -190,10 +241,60 @@ namespace FarmCuisine
                 Hud("start");nextCommand=0;pending=-1;
                 policy.Reset();
             }
-            if(DiagnosticCount==0 && stage.State==CropStage.Phase.Battle && !stage.Paused &&
-                (mode!="defeat" || stage.MatchNumber>1) && (mode!="camera" || frame>=515) && (mode!="close" || frame<2100 || frame>2860))
+            bool wardInput=(mode=="ward" || mode=="ward-miss") && WardInput();
+            if(!wardInput && mode!="camera-resize" && DiagnosticCount==0 && stage.State==CropStage.Phase.Battle && !stage.Paused &&
+                (mode!="defeat" || stage.MatchNumber>1) && (mode!="camera" || frame>=680) && (mode!="close" || frame<2100 || frame>2860))
                 Orders();
             frame++;
+        }
+
+        bool WardInput()
+        {
+            if(wardTestDone || stage.State!=CropStage.Phase.Battle || stage.Paused)return false;
+            if(wardTestFrame<0)
+            {
+                if(armedSelection>=0 || pending>=0 || !stage.CanTargetWard ||
+                   !stage.Combat.TryGetBossWarning(out var alert) || alert.Duration>1.45f ||
+                   alert.Duration<.72f)return false;
+                wardTestFrame=frame;
+                wardTestTarget=mode=="ward"?alert.At:new Vector2(alert.At.x>0?-9f:13f,CropCombat.LaneY);
+                pointer=stage.WorldToScreen(wardTestTarget);
+                Input=new DirectInput{point=pointer};
+                OpenWard();
+                Debug.Log($"CAPTURE_WARD aim={mode} action={alert.ActionId} targetX={wardTestTarget.x:F2} targetY={wardTestTarget.y:F2} t={stage.Combat.Time:F2} frame={frame}");
+                return true;
+            }
+            int elapsedFrames=frame-wardTestFrame;
+            if(elapsedFrames==3){Key(KeyCode.Escape);return true;}
+            if(elapsedFrames==4){OpenWard();return true;}
+            if(elapsedFrames==5 && stage.WardTargeting)
+            {
+                Click(stage.WorldToScreen(new Vector2(3,3)));
+                return true;
+            }
+            if(elapsedFrames<15)
+            {
+                pointer=stage.WorldToScreen(wardTestTarget);
+                Input=new DirectInput{point=pointer};
+                return true;
+            }
+            if(elapsedFrames==15){Click(stage.WorldToScreen(wardTestTarget));return true;}
+            if(elapsedFrames==16){Key(KeyCode.F);return true;}
+            wardTestDone=true;
+            return false;
+        }
+
+        void OpenWard()
+        {
+            if(mode=="ward-miss")Hud("support");
+            else Key(KeyCode.F);
+        }
+
+        static Vector2 UiPoint(float x,float y)
+        {
+            var area=Screen.safeArea;
+            float scale=Mathf.Min(area.width/960f,area.height/540f);
+            return area.center+new Vector2(x-480f,270f-y)*scale;
         }
 
         void Orders()
@@ -248,7 +349,8 @@ namespace FarmCuisine
 
         void Pan(Vector2 direction){var i=Input;i.pan=direction;Input=i;}
         void Key(KeyCode key){var i=Input;i.key=key;Input=i;}
-        void SetWheel(float value){var i=Input;i.wheel=value;Input=i;}
+        void SetWheel(float value){var i=Input;i.point=pointer;i.wheel=value;Input=i;}
+        void SetDrag(Vector2 value){var i=Input;i.point=pointer;i.drag=value;i.dragHeld=true;Input=i;}
         void Click(Vector2 at){pointer=at;var i=Input;i.point=at;i.click=true;Input=i;}
         void Hud(string id)
         {

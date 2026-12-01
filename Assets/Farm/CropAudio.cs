@@ -111,6 +111,7 @@ namespace FarmCuisine
             Register("hold", .12f, .48f, 1, NewAudio);
             Register("priority", .14f, .51f, 1, NewAudio);
             Register("impact", .09f, .35f, 0, NewAudio);
+            Register("ward_start", .15f, .73f, 2, NewAudio, "shield");
 
             Debug.Log($"CROP_AUDIO_READY cues={cues.Count} voices={VoiceCount} music={calm.clip!=null && surge.clip!=null} engine={AudioSettings.outputSampleRate}/{AudioSettings.speakerMode} routing=Master+BGM+SFX loop={calm.clip?.length:F2}s");
         }
@@ -144,12 +145,13 @@ namespace FarmCuisine
             return source;
         }
 
-        void Register(string name, float interval, float gain, int priority, string path=BaseAudio)
+        void Register(string name, float interval, float gain, int priority, string path=BaseAudio, string clipName=null)
         {
+            clipName ??= name;
             var takes = new[]
             {
-                Resources.Load<AudioClip>(path + name + "_0"),
-                Resources.Load<AudioClip>(path + name + "_1")
+                Resources.Load<AudioClip>(path + clipName + "_0"),
+                Resources.Load<AudioClip>(path + clipName + "_1")
             };
             if(takes[0] == null || takes[1] == null)
             {

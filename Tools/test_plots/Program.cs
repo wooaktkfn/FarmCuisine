@@ -97,13 +97,15 @@ class PlotChecks
         Check(plots.Grow(0) && plots.Grow(0),"grow crop before replacing");
         plots.Tick(20,(i,c,s)=>false);
         Check(plots.Cells[0].Waiting,"old crop has a completed production");
-        Check(plots.TryReplace(0,1,out var receipt) && receipt.Refund==29 && receipt.Net==-9 && receipt.WasWaiting &&
-            plots.Cells[0].Kind==1 && plots.Cells[0].Tier==0 && plots.Cells[0].Progress==0 && !plots.Cells[0].Waiting,
-            "successful exchange consumes old completion and resets production");
+        Check(plots.TryReplace(0,1,out var receipt) && receipt.Refund==36 && receipt.Net==12 && receipt.WasWaiting &&
+            receipt.NewTier==1 && receipt.FirstDeploymentSeconds==9 &&
+            plots.Cells[0].Kind==1 && plots.Cells[0].Tier==1 && plots.Cells[0].Progress==0 && !plots.Cells[0].Waiting,
+            "mature exchange transfers a sprout, consumes old completion and charges at least 12");
         Check(plots.Leaf==rules.initial+plots.Earned-plots.Spent+plots.Refunded &&
-            plots.Refunded==29,"refund is accounted once");
+            plots.Refunded==36,"refund is accounted once");
         Check(!plots.TryReplace(0,1,out _),"repeated confirmation does not issue a refund");
-        Check(plots.TryQuote(0,0,out var second) && second.Refund==5,"new crop carries its own purchase cost only");
+        Check(plots.TryQuote(0,0,out var second) && second.Refund==12 && second.NewTier==0,
+            "new crop carries its own purchase cost only");
 
         plots.Start();
         Check(plots.Plant(0,1) && plots.Plant(1,1) && plots.Plant(2,1) && plots.Plant(3,1),"fairness fixtures");

@@ -9,6 +9,8 @@ namespace FarmCuisine
         public float arenaDepth=3.55f,shieldMultiplier=.5f,chargeMultiplier=1.4f,
                      pierceMultiplier=.5f,burnSeconds=3f,burnDps=2f;
         public float bossRearRange=6.4f,bossRearRadius=1.38f,bossRearWindup=1.28f,bossRearDamage=29f;
+        public int wardCost=24, matureReplacementCreditPercent=45, matureReplacementMinCost=12;
+        public float wardCooldown=24, wardDuration=3.6f, wardReduction=.48f, wardRadius=2.08f;
         public CropType[] crops;
         public EnemyType[] enemies;
         public CropWave[] waves;
@@ -39,6 +41,6 @@ namespace FarmCuisine
     [Serializable] public sealed class CropGroup
     {
         public int enemy, count;
-        public float offset, interval;
+        public float offset, interval, attackScale, splashRadius;
     }
 }

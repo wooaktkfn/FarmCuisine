@@ -96,7 +96,17 @@ namespace FarmCuisine
                 if(k>0)details.Append(',');
                 details.Append(FormattableString.Invariant($@"[{combat.DamageDealt[k]:R},{combat.DamageTaken[k]:R},{combat.AbilityContribution[k]:R},{combat.AbilityUses[k]},{combat.CropDeaths[k]}]"));
             }
-            details.Append(']');
+            details.Append("],\"crop_role_impact\":[");
+            for(int k=0;k<combat.CropKills.Length;k++)
+            {
+                if(k>0)details.Append(',');
+                details.Append(FormattableString.Invariant($@"[{combat.CropKills[k]},{combat.EngagedCrops[k]},{combat.CropEngagementDelays[k]:R},{combat.CropDeathLifetimes[k]:R}]"));
+            }
+            bool wardReady=phase=="ACTIVE" && plots.Live && combat.WardCooldownRemaining==0 &&
+                combat.WardRemaining==0 && plots.Leaf>=rules.wardCost;
+            details.Append(FormattableString.Invariant($"],\"carrot_raider_kills\":{combat.CarrotRaiderKills},\"carrot_raider_damage\":{combat.CarrotRaiderDamage:R},\"pepper_multi_attacks\":{combat.PepperMultiHits},\"pepper_multi_damage\":{combat.PepperMultiDamage:R},\"ward_uses\":{combat.WardUses},\"ward_prevented\":{combat.WardPrevented:R},\"ward_active_seconds\":{combat.WardRemaining:R},\"ward_cooldown_seconds\":{combat.WardCooldownRemaining:R},\"ward_ready\":{Bit(wardReady)}"));
+            if(combat.TryGetBossWarning(out var warning))
+                details.Append(FormattableString.Invariant($",\"warning_action_id\":{warning.ActionId},\"warning_remaining\":{warning.Duration:R}"));
             Record("FRAME",details.ToString());
         }
 
@@ -105,7 +115,7 @@ namespace FarmCuisine
             if(!active)return;
             if(previousAllies!=combat.AliveAllies)CapSample();
             if(cue.Key=="melee" || cue.Key=="miss")return;
-            Record("CUE",FormattableString.Invariant($",\"key\":\"{cue.Key}\",\"id\":{cue.UnitId},\"kind\":{cue.Kind},\"amount\":{cue.Amount},\"action_id\":{cue.ActionId},\"target_id\":{cue.TargetId},\"x\":{cue.At.x:R},\"y\":{cue.At.y:R},\"origin_x\":{cue.Origin.x:R},\"origin_y\":{cue.Origin.y:R},\"radius\":{cue.Radius:R},\"duration\":{cue.Duration:R},\"wave\":{combat.Wave}"));
+            Record("CUE",FormattableString.Invariant($",\"key\":\"{cue.Key}\",\"id\":{cue.UnitId},\"kind\":{cue.Kind},\"amount\":{cue.Amount},\"action_id\":{cue.ActionId},\"target_id\":{cue.TargetId},\"x\":{cue.At.x:R},\"y\":{cue.At.y:R},\"origin_x\":{cue.Origin.x:R},\"origin_y\":{cue.Origin.y:R},\"radius\":{cue.Radius:R},\"duration\":{cue.Duration:R},\"value\":{cue.Value:R},\"related_action_id\":{cue.RelatedActionId},\"wave\":{combat.Wave}"));
         }
 
         internal void Decision(int cell,int order)

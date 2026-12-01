@@ -24,7 +24,7 @@ public sealed class CropImport : AssetPostprocessor
 
 public static class PreproductionBuild
 {
-    [MenuItem("Honeybrook/Build Crop Defense 09")]
+    [MenuItem("Honeybrook/Build Crop Defense 10")]
     public static void Build()
     {
         var rules=JsonUtility.FromJson<CropRules>(File.ReadAllText("Assets/Resources/Crop07/Rules.json"));
@@ -40,7 +40,7 @@ public static class PreproductionBuild
         stage.gameObject.AddComponent<CropCapture>();
         if(!EditorSceneManager.SaveScene(scene,path))throw new Exception("Scene save failed");
         EditorBuildSettings.scenes=new[]{new EditorBuildSettingsScene(path,true)};
-        PlayerSettings.productName="Farm Cuisine Defense Crop Defense 09";
+        PlayerSettings.productName="Farm Cuisine Defense Crop Defense 10";
         PlayerSettings.defaultScreenWidth=1920;
         PlayerSettings.defaultScreenHeight=1080;
         PlayerSettings.runInBackground=true;
@@ -49,6 +49,6 @@ public static class PreproductionBuild
         Directory.CreateDirectory("Build/Release");
         var report=BuildPipeline.BuildPlayer(new[]{path},"Build/Release/Honeybrook.exe",BuildTarget.StandaloneWindows64,BuildOptions.None);
         if(report.summary.result!=UnityEditor.Build.Reporting.BuildResult.Succeeded)throw new Exception("Windows build failed");
-        Debug.Log($"CROP09_BUILD_PASS {report.summary.totalSize}");
+        Debug.Log($"CROP10_BUILD_PASS {report.summary.totalSize}");
     }
 }

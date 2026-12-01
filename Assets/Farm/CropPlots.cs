@@ -14,17 +14,22 @@ namespace FarmCuisine
 
     public readonly struct CropReplacement
     {
-        public readonly int PreviousKind, PreviousTier, Cost, Refund;
+        public readonly int PreviousKind, PreviousTier, NewTier, Cost, Refund;
+        public readonly float FirstDeploymentSeconds;
         public readonly double LostProgress;
         public readonly bool WasWaiting;
         public int Net=>Cost-Refund;
 
-        internal CropReplacement(CropPlot crop,int price)
+        internal CropReplacement(CropPlot crop,CropType replacement,CropRules rules)
         {
             PreviousKind=crop.Kind;
             PreviousTier=crop.Tier;
-            Cost=price;
-            Refund=crop.Investment/4;
+            NewTier=crop.Tier==2?1:0;
+            FirstDeploymentSeconds=replacement.stages[NewTier].produceSeconds;
+            Cost=replacement.cost[0]+(NewTier==1?replacement.cost[1]:0);
+            Refund=NewTier==1
+                ?Math.Min(crop.Investment*rules.matureReplacementCreditPercent/100,Math.Max(0,Cost-rules.matureReplacementMinCost))
+                :crop.Investment/4;
             LostProgress=crop.Progress;
             WasWaiting=crop.Waiting;
         }
@@ -120,7 +125,7 @@ namespace FarmCuisine
         {
             quote=default;
             if(!CanManage(i) || (uint)replacement>=rules.crops.Length || Cells[i].Kind==replacement)return false;
-            quote=new CropReplacement(Cells[i],rules.crops[replacement].cost[0]);
+            quote=new CropReplacement(Cells[i],rules.crops[replacement],rules);
             return true;
         }
 
@@ -130,7 +135,7 @@ namespace FarmCuisine
             Leaf-=receipt.Net; Spent+=receipt.Cost; Refunded+=receipt.Refund;
             var cell=Cells[i];
             if(cell.Waiting)JobObserved?.Invoke("CANCELLED",i,cell,"REPLACED");
-            cell.Kind=replacement; cell.Tier=0; cell.Investment=receipt.Cost;
+            cell.Kind=replacement; cell.Tier=receipt.NewTier; cell.Investment=receipt.Cost;
             ResetProduction(cell);
             EconomyObserved?.Invoke("REPLACE",i,receipt.Cost,receipt.Refund,receipt.LostProgress);
             return true;
@@ -155,6 +160,13 @@ namespace FarmCuisine
         }
 
         bool CanManage(int i)=>Live && IsAvailable(i) && Cells[i].Kind>=0;
+
+        internal bool TrySpendWard()
+        {
+            if(!Live || !Debit(rules.wardCost))return false;
+            EconomyObserved?.Invoke("WARD",-1,rules.wardCost,0,0);
+            return true;
+        }
 
         static void ResetProduction(CropPlot cell)
         {

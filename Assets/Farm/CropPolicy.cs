@@ -21,7 +21,7 @@ namespace FarmCuisine
                 "line"=>new[]{0,2,0,2,0,2,2,3},
                 "rush"=>new[]{1,1,3,2,1,3,2,3},
                 "focus"=>new[]{0,1,2,3,3,3,0,1},
-                "adapt" or "adapt-static"=>new[]{0,1,2,3,0,2,3,1},
+                "adapt" or "adapt-only" or "adapt-static"=>new[]{0,1,2,3,0,2,3,1},
                 "carrot"=>new[]{1,1,1,1,1,1,1,1},
                 "wheat"=>new[]{2,2,2,2,2,2,2,2},
                 _=>new[]{0,1,2,3,0,1,2,3}
@@ -70,20 +70,21 @@ namespace FarmCuisine
             if(Name=="focus" && cells[0].Kind==0 && cells[0].Tier==0 && leaf>=rules.crops[0].cost[1])
                 return (0,4);
 
-            if(Name=="adapt" && wave>=3 && !rotated && PackThreat(VisibleForecast(rules,wave,now)))
+            if((Name=="adapt" || Name=="adapt-only") && wave>=3 && !rotated && PackThreat(VisibleForecast(rules,wave,now)))
             {
                 int chosen=-1;
                 for(int i=0;i<plots.ActiveCount;i++)
                 {
                     var p=cells[i];
                     if(p.Kind!=1 || p.Paused || p.Waiting || p.Progress>.68 ||
-                       !plots.TryQuote(i,3,out var quote) || leaf<quote.Net+rules.crops[3].cost[1])continue;
+                       !plots.TryQuote(i,3,out var quote) ||
+                       leaf<quote.Net+(quote.NewTier==0?rules.crops[3].cost[1]:0))continue;
                     if(chosen<0 || p.Tier<cells[chosen].Tier ||
                        p.Tier==cells[chosen].Tier && p.Progress<cells[chosen].Progress)chosen=i;
                 }
                 if(chosen>=0)return (chosen,13);
             }
-            if(responseBed>=0 && !priority && cells[responseBed].Waiting)return (responseBed,5);
+            if(Name=="adapt" && responseBed>=0 && !priority && cells[responseBed].Waiting)return (responseBed,5);
 
             if(Name=="focus" && now>42 && wave<=2 && cells[0].Tier==1 &&
                now-touched[0]>=11 && leaf>=rules.crops[0].cost[2]+(Variant==2?10:0))

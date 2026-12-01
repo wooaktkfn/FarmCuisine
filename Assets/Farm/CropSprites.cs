@@ -39,7 +39,7 @@ namespace FarmCuisine
     public sealed class CropEffects
     {
         const int NormalPool=192;
-        const int WarningPool=100;
+        const int WarningPool=144;
         static readonly Color32 ShieldGold=new(253,228,146,255), ShieldDark=new(139,114,75,255);
         static readonly Color32 PepperOrange=new(226,111,62,255), BossRed=new(177,71,52,255);
         static readonly Color32 FarmGreen=new(113,163,84,255), WindYellow=new(255,231,169,255);
@@ -127,11 +127,37 @@ namespace FarmCuisine
         public void BossWarning(BattleCue cue)
         {
             bool rear=cue.Key=="telegraph_rear";
-            var palette=rear?new Color32(169,103,203,255):BossRed;
-            var inner=rear?new Color32(251,197,235,240):WindYellow;
             float lifetime=cue.Duration+.08f;
-            Ring(cue.At,cue.Radius,palette,lifetime,true,cue.ActionId);
-            Ring(cue.At,Mathf.Max(.2f,cue.Radius-.14f),inner,lifetime,true,cue.ActionId);
+            if(!rear)
+            {
+                Ring(cue.At,cue.Radius,BossRed,lifetime,true,cue.ActionId);
+                Ring(cue.At,Mathf.Max(.2f,cue.Radius-.14f),WindYellow,lifetime,true,cue.ActionId);
+                return;
+            }
+            for(int i=0;i<32;i++)
+            {
+                int segment=i%8;
+                if(segment>=5)continue;
+                float angle=Mathf.PI*2*i/32;
+                var ray=new Vector2(Mathf.Cos(angle),Mathf.Sin(angle));
+                Put(cue.At+ray*cue.Radius,Vector2.zero,new(155,74,178,255),
+                    lifetime,true,4,4,true,cue.ActionId);
+                if(segment==0 || segment==4)
+                    Put(cue.At+ray*(cue.Radius-.23f),Vector2.zero,new(251,197,235,245),
+                        lifetime,true,3,3,true,cue.ActionId);
+            }
+        }
+
+        public void WardArea(BattleCue cue)
+        {
+            for(int i=0;i<36;i++)
+            {
+                float angle=Mathf.PI*2*i/36;
+                var at=cue.At+new Vector2(Mathf.Cos(angle),Mathf.Sin(angle))*cue.Radius;
+                bool anchor=i%9==0;
+                Put(at,Vector2.zero,anchor?new(244,225,150,255):new(43,136,103,235),
+                    cue.Duration+.12f,true,anchor?5:3,anchor?5:2,true,cue.ActionId);
+            }
         }
 
         public void ClearWarning(int actionId)
@@ -156,6 +182,9 @@ namespace FarmCuisine
         {
             switch(key)
             {
+                case "ward_block":
+                    Spray(at+Vector2.up*.27f,new(115,204,145,240),5,.24f,.95f);
+                    break;
                 case "shield":
                     int pieces=Accept(12);
                     for(int i=0;i<pieces;i++)

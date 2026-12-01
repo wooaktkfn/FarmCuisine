@@ -11,6 +11,7 @@
     <Compile Include="$(CombatRoot)/CropCombat.cs" Link="CropCombat.cs" />
     <Compile Include="$(CombatRoot)/CropSpace.cs" Link="CropSpace.cs" Condition="Exists('$(CombatRoot)/CropSpace.cs')" />
     <Compile Include="../../Assets/Farm/CropRules.cs" Link="CropRules.cs" />
+    <Compile Include="../../Assets/Farm/CropPlots.cs" Link="CropPlots.cs" />
     <Reference Include="UnityEngine.CoreModule"><HintPath>$(UnityManaged)/UnityEngine.CoreModule.dll</HintPath></Reference>
   </ItemGroup>
 </Project>

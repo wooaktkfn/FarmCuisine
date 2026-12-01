@@ -9,9 +9,11 @@ namespace FarmCuisine
         public readonly string Key;
         public readonly Vector2 At,Origin;
         public readonly int Kind,Amount,UnitId,ActionId,TargetId;
-        public readonly float Radius,Duration;
+        public readonly float Radius,Duration,Value;
+        public readonly int RelatedActionId;
 
-        public BattleCue(string key,Vector2 at,int kind=-1,int amount=0,int unitId=0,float radius=0,Vector2? origin=null, int actionId=0, int targetId=0,float duration=0)
+        public BattleCue(string key,Vector2 at,int kind=-1,int amount=0,int unitId=0,float radius=0,Vector2? origin=null,
+                         int actionId=0,int targetId=0,float duration=0,float value=0,int relatedActionId=0)
         {
             Key=key;
             At=at;
@@ -23,6 +25,8 @@ namespace FarmCuisine
             TargetId=targetId;
             Radius=radius;
             Duration=duration;
+            Value=value;
+            RelatedActionId=relatedActionId;
         }
     }
 
@@ -42,6 +46,7 @@ namespace FarmCuisine
         internal CropPawn[] Slots;
         internal float BurnUntil,BurnTick,ChargeTravel;
         internal bool Charging,SpecialReady;
+        internal bool InflictedDamage;
         internal bool Pending,AimingAtBase;
         internal bool RearAttack;
         internal CropPawn Target,Aim,BurnOwner;
@@ -69,6 +74,12 @@ namespace FarmCuisine
         readonly CropSpace index=new();
         public readonly float[] DamageDealt=new float[4],DamageTaken=new float[4],AbilityContribution=new float[4];
         public readonly int[] CropDeaths=new int[4],AbilityUses=new int[4];
+        public readonly int[] CropKills=new int[4],EngagedCrops=new int[4];
+        public readonly double[] CropDeathLifetimes=new double[4],CropEngagementDelays=new double[4];
+        public int CarrotRaiderKills {get;private set;}
+        public float CarrotRaiderDamage {get;private set;}
+        public int PepperMultiHits {get;private set;}
+        public float PepperMultiDamage {get;private set;}
         public int SlotWaitTicks {get;private set;}
         public int BlockedSpawnTicks {get;private set;}
         public int AttackStarts {get;private set;}
@@ -81,7 +92,7 @@ namespace FarmCuisine
         float lastSpawnBlock=-100;
         readonly CropRules rules;
         readonly Action<BattleCue> cue;
-        readonly List<(float at,int wave,int type,float entryY)> schedule=new();
+        readonly List<(float at,int wave,int type,float entryY,float attackScale,float splashRadius)> schedule=new();
         readonly CropPawn[] standby=new CropPawn[StandbyRows*StandbyColumns];
         readonly int[] outstanding;
         readonly bool[] cleared;
@@ -104,6 +115,13 @@ namespace FarmCuisine
         public float MeanAllies=>Time>0?(float)(allyIntegral/Time):0;
         public float NextWaveIn=>Wave<rules.waves.Length?Mathf.Max(0,rules.waves[Wave].at-(float)Time):-1;
         public string NextWaveName=>Wave<rules.waves.Length?rules.waves[Wave].name:"";
+        int wardId;
+        double wardUntil,wardCooldownUntil;
+        public Vector2 WardCenter {get;private set;}
+        public int WardUses {get;private set;}
+        public float WardPrevented {get;private set;}
+        public float WardRemaining=>wardId==0?0:Mathf.Max(0,(float)(wardUntil-Time));
+        public float WardCooldownRemaining=>Mathf.Max(0,(float)(wardCooldownUntil-Time));
 
         public CropCombat(CropRules rules,Action<BattleCue> cue)
         {
@@ -126,7 +144,8 @@ namespace FarmCuisine
                             :group.enemy==1
                                 ?LaneY+((i+g)%2==0?1:-1)*depth*.72f
                                 :group.enemy==4?LaneY:float.NaN;
-                        schedule.Add((wave.at+group.offset+group.interval*i,w,group.enemy,entryY));
+                        schedule.Add((wave.at+group.offset+group.interval*i,w,group.enemy,entryY,
+                            group.attackScale>0?group.attackScale:1,group.splashRadius));
                     }
                 }
             }
@@ -152,8 +171,55 @@ namespace FarmCuisine
             index.Fill(Pawns,false);
             Array.Clear(DamageDealt,0,4);Array.Clear(DamageTaken,0,4);Array.Clear(AbilityContribution,0,4);
             Array.Clear(CropDeaths,0,4);Array.Clear(AbilityUses,0,4);
+            Array.Clear(CropKills,0,4);Array.Clear(EngagedCrops,0,4);
+            Array.Clear(CropDeathLifetimes,0,4);Array.Clear(CropEngagementDelays,0,4);
+            CarrotRaiderKills=PepperMultiHits=0;
+            CarrotRaiderDamage=PepperMultiDamage=0;
             FirstContact=-1;
             Won=Lost=false;
+            wardId=WardUses=0;
+            wardUntil=wardCooldownUntil=WardPrevented=0;
+            WardCenter=Vector2.zero;
+        }
+
+        public bool IsWardPosition(Vector2 at)=>
+            at.x>=VaultX && at.x<=ForwardStop && at.y>=LaneY-depth && at.y<=LaneY+depth;
+
+        internal bool TryPlaceWard(Vector2 at,CropPlots plots)
+        {
+            if(Won || Lost || wardId!=0 || WardCooldownRemaining>0 ||
+               !IsWardPosition(at) || !plots.TrySpendWard())return false;
+            // Tactical clicks must not change pawn IDs used in deterministic movement and target selection.
+            wardId=int.MaxValue-++WardUses;
+            WardCenter=at;
+            wardUntil=Time+rules.wardDuration;
+            wardCooldownUntil=Time+rules.wardCooldown;
+            cue?.Invoke(new BattleCue("ward_start",at,amount:rules.wardCost,radius:rules.wardRadius,
+                actionId:wardId,duration:rules.wardDuration));
+            return true;
+        }
+
+        internal void StopWard()
+        {
+            if(wardId==0)return;
+            int finished=wardId;
+            wardId=0;
+            cue?.Invoke(new BattleCue("ward_end",WardCenter,radius:rules.wardRadius,actionId:finished));
+        }
+
+        public bool TryGetBossWarning(out BattleCue warning)
+        {
+            foreach(var boss in Pawns)
+            {
+                if(boss.WarningId==0 || boss.Hp<=0)continue;
+                float remaining=Mathf.Max(0,boss.AttackAt+boss.ActiveWindup-(float)Time);
+                warning=new BattleCue(boss.RearAttack?"telegraph_rear":"telegraph",boss.WarningPoint,
+                    boss.Kind,unitId:boss.Id,radius:boss.WarningRadius,origin:boss.At,
+                    actionId:boss.WarningId,targetId:boss.Aim?.Id??0,duration:remaining);
+                return true;
+            }
+            warning=default;
+            return false;
         }
 
         public bool Deploy(int crop,int stage)
@@ -179,17 +245,17 @@ namespace FarmCuisine
             return true;
         }
 
-        bool Invade(int kind,int wave,float entryY)
+        bool Invade(int kind,int wave,float entryY,float attackScale,float splashRadius)
         {
             var profile=rules.enemies[kind];
             var pawn=Spawn(12+kind,true,profile.radius,profile.hp,entryY);
             if(pawn==null){SpawnWait(true);return false;}
-            pawn.Damage=profile.damage;
+            pawn.Damage=profile.damage*attackScale;
             pawn.Speed=profile.speed;
             pawn.Range=profile.range;
             pawn.Windup=profile.windup;
             pawn.AttackSeconds=profile.attackSeconds;
-            pawn.Splash=profile.splash;
+            pawn.Splash=Mathf.Max(profile.splash,splashRadius);
             pawn.Armor=profile.armor;
             pawn.Reward=profile.reward;
             pawn.Wave=wave;
@@ -286,6 +352,7 @@ namespace FarmCuisine
             if(Won || Lost || dt<=0)return;
             Time+=dt;
             float now=(float)Time;
+            if(wardId!=0 && Time>=wardUntil)StopWard();
             allyIntegral+=AliveAllies*dt;
             while(Wave<rules.waves.Length && now+.0001f>=rules.waves[Wave].at)
             {
@@ -295,7 +362,7 @@ namespace FarmCuisine
             while(spawnIndex<schedule.Count && now+.0001f>=schedule[spawnIndex].at)
             {
                 var spawn=schedule[spawnIndex];
-                if(!Invade(spawn.type,spawn.wave,spawn.entryY))break;
+                if(!Invade(spawn.type,spawn.wave,spawn.entryY,spawn.attackScale,spawn.splashRadius))break;
                 spawnIndex++;
             }
 
@@ -651,7 +718,7 @@ namespace FarmCuisine
             else if(pawn.Splash>0)
             {
                 Vector2 point=target.At;
-                Emit("splash",point,pawn,radius:pawn.Splash,origin:pawn.At);
+                Emit(pawn.Enemy?"shell_splash":"splash",point,pawn,radius:pawn.Splash,origin:pawn.At);
                 if(ApplySplash(pawn,point,now))AttackHits++;
             }
             else
@@ -687,7 +754,7 @@ namespace FarmCuisine
                 if(applied<=0)continue;
                 hit=true;
                 Emit("boss_hit",victim.At,boss,Mathf.RoundToInt(applied),radius:boss.WarningRadius,
-                    origin:boss.WarningPoint,actionId:boss.WarningId,targetId:victim.Id);
+                    origin:boss.WarningPoint,actionId:boss.WarningId,targetId:victim.Id,value:applied);
             }
             return hit;
         }
@@ -702,6 +769,8 @@ namespace FarmCuisine
         bool ApplySplash(CropPawn source,Vector2 point,float now)
         {
             bool hit=false;
+            int targets=0;
+            float totalDamage=0;
             foreach(var victim in index.Around(point,source.Splash+.3f))
             {
                 if(victim.Enemy==source.Enemy || victim.Hp<=0)continue;
@@ -709,7 +778,8 @@ namespace FarmCuisine
                 float distance=(victim.At-point).magnitude;
                 if(distance>radius)continue;
                 float mul=Mathf.Lerp(1,.72f,distance/radius);
-                hit|=Damage(victim,source.Damage*mul,source,now)>0;
+                float dealt=Damage(victim,source.Damage*mul,source,now);
+                if(dealt>0){hit=true;targets++;totalDamage+=dealt;}
                 if(source.Kind!=11 || victim.Hp<=0 || rules.burnSeconds<=0 || rules.burnDps<=0)continue;
                 if(victim.BurnOwner==null)
                 {
@@ -719,6 +789,11 @@ namespace FarmCuisine
                 }
                 victim.BurnOwner=source;
                 victim.BurnUntil=now+rules.burnSeconds;
+            }
+            if(!source.Enemy && source.Kind/3==3 && targets>1)
+            {
+                PepperMultiHits++;
+                PepperMultiDamage+=totalDamage;
             }
             return hit;
         }
@@ -809,9 +884,34 @@ namespace FarmCuisine
                 Emit("shield",victim.At,victim,Mathf.RoundToInt(blocked),origin:source.At,targetId:source.Id);
             }
             float damage=Mathf.Min(victim.Hp,net);
+            if(wardId!=0 && !victim.Enemy && source.Enemy &&
+               (victim.At-WardCenter).sqrMagnitude<=rules.wardRadius*rules.wardRadius)
+            {
+                float reduced=Mathf.Min(victim.Hp,net*(1-rules.wardReduction));
+                float prevented=damage-reduced;
+                damage=reduced;
+                if(prevented>0)
+                {
+                    WardPrevented+=prevented;
+                    cue?.Invoke(new BattleCue("ward_block",victim.At,victim.Kind,
+                        Mathf.RoundToInt(prevented),victim.Id,rules.wardRadius,WardCenter,wardId,victim.Id,
+                        value:prevented,relatedActionId:source.WarningId));
+                }
+            }
             victim.Hp=Mathf.Max(0,victim.Hp-damage);
             victim.HitAt=now;
-            if(!source.Enemy)DamageDealt[source.Kind/3]+=damage;
+            if(!source.Enemy)
+            {
+                int crop=source.Kind/3;
+                DamageDealt[crop]+=damage;
+                if(!source.InflictedDamage)
+                {
+                    source.InflictedDamage=true;
+                    EngagedCrops[crop]++;
+                    CropEngagementDelays[crop]+=now-source.SpawnAt;
+                }
+                if(crop==1 && victim.Kind==13)CarrotRaiderDamage+=damage;
+            }
             if(!victim.Enemy)DamageTaken[victim.Kind/3]+=damage;
             Emit("hit",victim.At,victim,Mathf.RoundToInt(damage),origin:source.At);
             if(victim.Hp>0)return damage;
@@ -828,6 +928,11 @@ namespace FarmCuisine
             Emit("death",victim.At,victim);
             if(victim.Enemy)
             {
+                if(!source.Enemy)
+                {
+                    CropKills[source.Kind/3]++;
+                    if(source.Kind/3==1 && victim.Kind==13)CarrotRaiderKills++;
+                }
                 Kills++;
                 AliveEnemies--;
                 outstanding[victim.Wave]--;
@@ -837,6 +942,7 @@ namespace FarmCuisine
             {
                 AliveAllies--;
                 CropDeaths[victim.Kind/3]++;
+                CropDeathLifetimes[victim.Kind/3]+=now-victim.SpawnAt;
             }
             return damage;
         }
@@ -939,10 +1045,13 @@ namespace FarmCuisine
             Lost=!won;
             Shots.Clear();
             foreach(var pawn in Pawns)CancelWarning(pawn);
+            StopWard();
+            wardCooldownUntil=0;
             cue?.Invoke(new BattleCue(won?"victory":"defeat",new Vector2(VaultX,LaneY),amount:Kills));
         }
 
-        void Emit(string key,Vector2 at,CropPawn pawn,int amount=0,float radius=0,Vector2? origin=null,int actionId=0,int targetId=0,float duration=0) =>
-            cue?.Invoke(new BattleCue(key,at,pawn.Kind,amount,pawn.Id,radius,origin,actionId,targetId,duration));
+        void Emit(string key,Vector2 at,CropPawn pawn,int amount=0,float radius=0,Vector2? origin=null,
+                  int actionId=0,int targetId=0,float duration=0,float value=0) =>
+            cue?.Invoke(new BattleCue(key,at,pawn.Kind,amount,pawn.Id,radius,origin,actionId,targetId,duration,value));
     }
 }
