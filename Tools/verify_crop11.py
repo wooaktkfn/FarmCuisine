@@ -1230,7 +1230,8 @@ def verify_gpu(attempt):
 
 
 def runtime_measurement(attempt):
-    info = ensure_run(attempt, "realtime", "wide", size=REVIEW_SIZE, seconds=360, dry=True,
+    # Real-time simulation can finish later than the fixed-clock replay.
+    info = ensure_run(attempt, "realtime", "wide", size=REVIEW_SIZE, seconds=420, dry=True,
                       realtime=True, audio=True, performance=True)
     require(len(info["results"]) == 1, "Runtime measurement did not reach real match result")
     return runtime_dir(attempt, "realtime"), info, text(check_reference(attempt, info["log"]))
