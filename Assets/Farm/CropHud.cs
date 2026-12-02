@@ -6,14 +6,19 @@ namespace FarmCuisine
     {
         static readonly Color32 Soil=new(111,84,55,255), Moss=new(72,123,70,255), Alert=new(147,65,49,255),
             Parchment=new(232,215,174,255), Divider=new(180,151,102,255), Quiet=new(95,95,68,255);
-        static readonly string[] Roles={"방패","돌격","원거리","범위"};
+        static readonly string[] Roles={"전열 방패","돌격 근접","후열 발사","군집 견제"};
         static readonly string[] Rank={"I","II","III"};
-        const int DockY=435;
-        const int CommandY=478;
-        bool forecastOpen, inspectOpen;
-        int inspectPlot=-1, earnedSeen, spentSeen, refundedSeen, leafChange;
-        float leafChangeUntil;
-        string leafChangeCause;
+        static readonly string[] CropDescriptions={
+            "앞에서 해충의 공격을 받습니다. 성체는 처음 받는 피해를 줄입니다.",
+            "앞으로 빠르게 나아가 찌릅니다. 성체는 첫 타격에 돌진합니다.",
+            "전열 뒤에서 밀알을 발사합니다. 성체의 밀알은 한 기를 더 관통합니다.",
+            "가까이 모인 해충을 함께 타격합니다. 성체는 실제 명중한 해충에 화상을 남깁니다."
+        };
+        const int DockY=472;
+        bool forecastOpen, hintDismissed;
+        int earnedSeen, spentSeen, refundedSeen, leafChange;
+        float leafChangeUntil, toastUntil;
+        string leafChangeCause, toast;
         static Texture2D leafIcon, shieldIcon, armyIcon, lockIcon, flagIcon;
 
         void OnGUI()
@@ -22,10 +27,11 @@ namespace FarmCuisine
             BeginUi();
             if(CropCapture.Gallery){DrawGallery();EndUi();return;}
             ReadLeafChanges();
-            if(ModalInput || replacementBed>=0 || WardTargeting)DismissInterface();
+            if(toast!=notice){toast=notice;toastUntil=Time.unscaledTime+2.8f;}
             if(!Overview)DrawWorldHud();
             DrawInterface();
             if(WardTargeting)DrawWardPreview();
+            if(seedDrag>=0)DrawSeedCursor();
             EndUi();
         }
 
@@ -33,23 +39,25 @@ namespace FarmCuisine
         {
             if(Plots==null || CropCapture.Gallery)return;
             DrawLedger();
+            DrawSeedPalette();
             if(Overview && !ModalInput)
             {
-                Card(315,483,330,45);
-                Label(329,483,302,"전체 지도",1);
-                Label(329,504,302,"살펴볼 곳을 클릭하거나 [M]으로 돌아오세요.",0,Quiet);
+                Card(330,421,300,42);
+                Label(343,428,275,"살펴볼 곳을 클릭하세요 · [M] 복귀",0);
             }
             else if(State==Phase.Preparation)DrawPreparation();
-            else
+            else if(!ModalInput)
             {
-                DrawDock();
                 DrawWard();
                 DrawBossLedger();
-                if(!ModalInput && replacementBed<0 && !WardTargeting)
+                if(forecastOpen)DrawWaveDetails();
+                else if(plotPopup>=0)DrawPlotPopup();
+                else if(seedDrag<0 && Time.unscaledTime<toastUntil && !string.IsNullOrEmpty(toast) && !toast.StartsWith("카드를"))
                 {
-                    if(forecastOpen)DrawWaveDetails();
-                    else if(inspectOpen && Picked==inspectPlot && Plots.Cells[inspectPlot].Kind>=0)DrawCropDetails();
+                    Card(692,138,256,34);
+                    Label(705,143,227,toast,0,Quiet);
                 }
+                else if(!hintDismissed && seedDrag<0 && !WardTargeting && Combat.Time<35)DrawFirstHint();
             }
             if(!ModalInput)return;
             ColorRect(0,0,960,540,new Color(.13f,.16f,.10f,.58f));
@@ -59,8 +67,9 @@ namespace FarmCuisine
 
         protected override bool DismissInterface()
         {
-            bool open=forecastOpen || inspectOpen;
-            forecastOpen=inspectOpen=false;
+            bool closed=ClosePlotPopup();
+            bool open=closed || forecastOpen;
+            forecastOpen=false;
             return open;
         }
 
@@ -68,9 +77,9 @@ namespace FarmCuisine
         {
             int earned=Plots.Earned-earnedSeen,spent=Plots.Spent-spentSeen,refund=Plots.Refunded-refundedSeen;
             earnedSeen=Plots.Earned;spentSeen=Plots.Spent;refundedSeen=Plots.Refunded;
-            if(State==Phase.Preparation){leafChangeUntil=0;leafChange=0;DismissInterface();return;}
+            if(State==Phase.Preparation){leafChangeUntil=0;leafChange=0;return;}
             if(earned<=0 && spent<=0 && refund<=0)return;
-            string cause=refund>0?"교체":spent>0?"사용":"해충 처치";
+            string cause=refund>0?"판매":spent>0?"사용":"해충 처치";
             int change=earned+refund-spent;
             bool accumulate=leafChangeCause==cause && cause=="해충 처치" && Time.time<leafChangeUntil;
             leafChange=accumulate?leafChange+change:change;
@@ -80,11 +89,11 @@ namespace FarmCuisine
 
         void DrawLedger()
         {
-            Card(12,8,936,48);
+            Card(12,8,453,48);
+            Card(474,8,267,48);
+            Card(748,8,200,48);
             ColorRect(157,15,1,33,Divider);
             ColorRect(318,15,1,33,Divider);
-            ColorRect(469,15,1,33,Divider);
-            ColorRect(741,15,1,33,Divider);
             Stamp("leaf",22,18,21,Moss);
             Label(49,10,102,"잎새",0,Quiet);
             Label(49,23,102,(State==Phase.Preparation?Rules.initial:Plots.Leaf).ToString(),3);
@@ -126,169 +135,111 @@ namespace FarmCuisine
         void ToggleForecast()
         {
             forecastOpen=!forecastOpen;
-            inspectOpen=false;
+            ClosePlotPopup();
         }
 
         void DrawPreparation()
         {
-            Card(12,435,936,97);
-            ColorRect(15,439,4,88,Moss);
-            Label(27,439,350,"작물 방어전",2);
-            Label(28,477,388,"작물을 심고 길러 여섯 공세에서 저장고를 지키세요.",1);
-            Label(28,505,825,"밭 클릭으로 관리 · 1–4 파종 · WASD 이동 · 휠 확대",0,Quiet);
+            Card(212,344,536,110);
+            ColorRect(224,355,4,44,Moss);
+            Label(239,350,349,"작물 방어전",2);
+            Label(239,390,350,"카드를 빈 밭에 끌고, 심은 작물은 클릭하세요.",1);
+            Label(239,415,350,"감자·당근·밀·고추를 빈 밭 한 칸씩 심어 보세요.",0,Quiet);
+            ActionButton("start",604,368,124,50,"전투 시작",StartBattle,!Overview);
+        }
+
+        void DrawFirstHint()
+        {
+            Card(365,67,342,60);
+            Label(378,72,279,"카드를 빈 밭에 끌어서 파종",1,Green);
+            Label(378,99,281,"감자·당근·밀·고추를 한 칸씩 심으세요.",0,Quiet);
+            ActionButton("hintClose",669,75,25,25,"×",()=>hintDismissed=true,true,false,"안내 닫기",true);
+        }
+
+        void DrawSeedPalette()
+        {
+            Card(42,DockY,876,59);
             for(int k=0;k<4;k++)
             {
-                int x=423+k*82;
-                DrawCropIcon(sprites.Plant(k,1,0),x,449,29);
-                Label(x+26,452,56,Rules.crops[k].name,0);
-                Label(x+26,470,56,Roles[k],0,Quiet);
-            }
-            ActionButton("start",769,453,169,58,"전투 시작",StartBattle,!Overview,false,"초기 잎새로 첫 작물을 심습니다.");
-        }
-
-        void DrawDock()
-        {
-            DrawPlotStrip();
-            Card(12,CommandY,936,55);
-            int picked=Picked;
-            var cell=picked<0?null:Plots.Cells[picked];
-            if(replacementBed>=0){DrawReplacement();return;}
-            if(cell==null || cell.Kind<0){DrawSeedPalette(picked);return;}
-            DrawCropCommands(picked,cell);
-        }
-
-        void DrawPlotStrip()
-        {
-            for(int i=0;i<Plots.Cells.Length;i++)
-            {
-                int plot=i,x=12+i*118;
-                var cell=Plots.Cells[i];
-                bool open=Plots.IsAvailable(i),selected=Picked==i;
-                string hint=!open?LockedReason(i):cell.Kind<0?"빈 밭입니다. 파종할 작물을 고르세요.":
-                    $"{Rules.crops[cell.Kind].name} {Tiers[cell.Tier]} · {ProductionState(cell)}"+(cell.Priority?" · 우선 출격":"");
-                ActionButton("bed"+i,x,DockY,110,39,null,()=>ActivateBed(plot),true,selected,hint,true);
-                Label(x+4,DockY+3,19,(i+1).ToString(),0,Quiet);
-                if(!open)
-                {
-                    Stamp("lock",x+24,DockY+10,16,Soil);
-                    Label(x+47,DockY+3,60,"잠김",0,Quiet);
-                    Label(x+47,DockY+18,60,$"{Plots.AvailableFromWave(i)}공세",0,Soil);
-                    continue;
-                }
-                if(cell.Kind<0)
-                {
-                    ColorRect(x+23,DockY+19,16,6,Divider);
-                    ColorRect(x+26,DockY+16,11,3,Soil);
-                    Label(x+45,DockY+10,62,"빈 밭",0,Quiet);
-                    continue;
-                }
-                DrawCropIcon(sprites.Plant(cell.Kind,cell.Tier,0),x+18,DockY+2,31);
-                Label(x+51,DockY+1,57,$"{Rules.crops[cell.Kind].name} {Rank[cell.Tier]}",0);
-                Label(x+51,DockY+17,57,ProductionState(cell),0,cell.Paused||cell.Waiting?Alert:Quiet);
-                Meter(x+3,DockY+34,104,3,(float)cell.Progress,cell.Paused?Soil:CropColors[cell.Kind]);
-                if(cell.Priority)Stamp("flag",x+5,DockY+20,9,Soil);
-            }
-        }
-
-        string ProductionState(CropPlot cell)
-        {
-            if(cell.Paused)return "정지";
-            if(cell.Waiting)return Combat.AliveAllies>=Rules.cap?"상한 대기":"출격 대기";
-            float eta=Mathf.Max(0,(float)(1-cell.Progress)*Rules.crops[cell.Kind].stages[cell.Tier].produceSeconds);
-            return $"{eta:0.0}초";
-        }
-
-        void DrawSeedPalette(int picked)
-        {
-            bool locked=picked>=0 && !Plots.IsAvailable(picked);
-            Label(23,481,224,picked<0?"파종할 작물 고르기":locked?$"{picked+1}번 밭 · 잠김":$"{picked+1}번 밭 · 파종",1);
-            string message=locked?LockedReason(picked):seedMode>=0?$"{Rules.crops[seedMode].name} 파종 중 · 우클릭 취소":notice;
-            Paragraph(23,503,223,27,message,locked?Alert:Quiet);
-            for(int k=0;k<4;k++)
-            {
-                int kind=k,x=254+k*171;
                 var crop=Rules.crops[k];
-                bool affordable=Plots.Leaf>=crop.cost[0];
-                string hint=locked?LockedReason(picked):!affordable?$"잎새 {crop.cost[0]-Plots.Leaf}개 부족 · {crop.role}":crop.role;
-                ActionButton("crop"+k,x,483,166,45,null,()=>Choose(kind),!locked&&affordable,seedMode==k,hint,true);
-                DrawCropIcon(sprites.Plant(k,0,0),x+7,486,35);
-                Label(x+46,485,113,$"{crop.name} [{k+1}] · {crop.cost[0]} 잎",0);
-                Label(x+46,503,113,affordable?$"{Roles[k]} · {crop.stages[0].produceSeconds:0.#}초":"잎새 부족",0,affordable?Quiet:Alert);
+                bool enabled=State==Phase.Battle && !Paused && !Overview && Plots.Leaf>=crop.cost[0];
+                int x=50+k*216;
+                string detail=CropDescriptions[k] + (State==Phase.Battle && !enabled?" · 현재 파종할 수 없습니다.":"");
+                ActionButton("crop"+k,x,479,212,44,null,null,enabled,seedDrag==k,detail,true);
+                ColorRect(x+2,482,3,37,enabled?CropColors[k]:Divider);
+                ColorRect(x+6,486,29,29,new Color32(185,159,108,120));
+                DrawCropIcon(sprites.Plant(k,1,0),x+5,483,32);
+                Label(x+43,481,77,crop.name,1);
+                string price=State==Phase.Battle && !Paused && !Overview && !enabled?$"{crop.cost[0]} 잎 · 부족":$"{crop.cost[0]} 잎";
+                Label(x+112,482,94,price,0,enabled?Soil:Quiet);
+                Label(x+43,502,163,$"{Roles[k]} · 첫 출격 {crop.stages[0].produceSeconds:0.#}초",0,Quiet);
             }
         }
 
-        void DrawCropCommands(int i,CropPlot cell)
+        void DrawPlotPopup()
         {
+            int i=plotPopup;
+            if(!Plots.TryQuoteSale(i,out var sale))return;
+            var cell=Plots.Cells[i];
             var crop=Rules.crops[cell.Kind];
-            var stage=crop.stages[cell.Tier];
-            bool grow=cell.Tier<2;
-            int price=grow?crop.cost[cell.Tier+1]:0;
-            string status=cell.Paused || cell.Waiting?ProductionState(cell):"출격 "+ProductionState(cell);
-            Label(23,479,380,$"{i+1}번 · {crop.name} {Tiers[cell.Tier]}   /   {Roles[cell.Kind]} · {status}",1);
-            string stats=$"체력 {stage.hp:0}  ·  공격 {stage.damage:0.#}  ·  {stage.attackSeconds:0.#}초마다";
-            string detail=seedMode>=0?$"{Rules.crops[seedMode].name} 연속 파종 · 빈 밭 클릭 / 우클릭 취소":
-                grow?stats:$"{stats}  ·  {AbilityName(cell.Kind)}";
-            Label(23,501,385,detail,0,seedMode>=0?Moss:Quiet);
-            string growHint=grow?GrowthChange(crop,cell.Tier):"이미 성체입니다. 이후 출격부터 성체 능력이 적용됩니다.";
-            bool affordable=Plots.Leaf>=price;
-            if(grow && !affordable)growHint=$"잎새 {price-Plots.Leaf}개 부족. "+growHint;
-            string growLabel=!grow?"성체 · 성장 완료":affordable?$"성장 [E] · {price} 잎":$"잎새 부족 · {price} 필요";
-            ActionButton("grow",422,481,132,25,growLabel,()=>Grow(i),grow&&affordable,false,growHint);
-            ActionButton("replace",560,481,82,25,"교체 [R]",BeginReplacement,true,false,"다른 작물과 교체 비용을 먼저 확인합니다.");
-            ActionButton("production",648,481,103,25,cell.Paused?"생산 재개 [T]":"생산 정지 [T]",
-                ToggleProduction,true,cell.Paused,"생산 진행률을 유지합니다.");
-            ActionButton("priority",757,481,96,25,cell.Priority?"우선 해제 [Q]":"우선 출격 [Q]",
-                TogglePriority,true,cell.Priority,"완료된 생산 작업의 출격 순서를 조정합니다.");
-            ActionButton("inspect",859,481,82,25,inspectOpen&&inspectPlot==i?"상세 닫기":"작물 상세",
-                ()=>{inspectOpen=!inspectOpen||inspectPlot!=i;inspectPlot=i;forecastOpen=false;},true,inspectOpen&&inspectPlot==i,null,true);
-            Label(422,510,514,notice,0,Quiet);
-        }
-
-        static string GrowthChange(CropType crop,int tier)
-        {
-            var now=crop.stages[tier];
-            var next=crop.stages[tier+1];
-            return $"체력 {now.hp:0} → {next.hp:0}, 공격 {now.damage:0.#} → {next.damage:0.#}, 생산 {now.produceSeconds:0.#} → {next.produceSeconds:0.#}초";
-        }
-
-        void DrawCropDetails()
-        {
-            var cell=Plots.Cells[inspectPlot];
-            var crop=Rules.crops[cell.Kind];
-            var stage=crop.stages[cell.Tier];
-            Card(363,132,358,116);
-            DrawCropIcon(sprites.Plant(cell.Kind,cell.Tier,0),370,137,38);
-            Label(413,135,296,$"{crop.name} {Tiers[cell.Tier]} · {Roles[cell.Kind]}",1);
-            Label(413,158,296,$"사거리 {crop.range:0.#} · 생산 주기 {stage.produceSeconds:0.#}초 · {ProductionState(cell)}",0,Quiet);
-            Paragraph(374,178,334,29,crop.role);
-            Label(374,205,334,cell.Tier<2?GrowthChange(crop,cell.Tier):"최대 성장 단계",0,Quiet);
-            Label(374,224,334,"성체 능력 · "+AbilityName(cell.Kind),0,Moss);
-        }
-
-        void DrawReplacement()
-        {
-            var old=Plots.Cells[replacementBed];
-            bool quoted=Plots.TryQuote(replacementBed,replacementKind,out var deal);
-            string before=$"{Rules.crops[old.Kind].name} {Tiers[old.Tier]}";
-            string after=quoted?$" → {Rules.crops[replacementKind].name} {Tiers[deal.NewTier]}":" → 새 작물 선택";
-            Label(23,480,424,$"{replacementBed+1}번 · "+before+after,1);
-            for(int k=0;k<4;k++)
+            var anchor=WorldHud(Bed(i));
+            if(!WorldViewport.Contains(WorldToScreen(Bed(i))))return;
+            const int width=264;
+            int height=saleConfirm?132:116;
+            float rightOfField=WorldHud(Bed(3)+Vector2.right*1.5f).x+8;
+            float leftOfField=WorldHud(Bed(0)+Vector2.left*1.5f).x-width-8;
+            float x=rightOfField+width<=946?rightOfField:leftOfField>=13?leftOfField:anchor.x+43;
+            if(x+width>946)x=anchor.x-width-43;
+            x=Mathf.Round(Mathf.Clamp(x,13,947-width));
+            float y=Mathf.Round(Mathf.Clamp(anchor.y-43,62,DockY-height-9));
+            if(x+width>463 && x<949 && y<139 && Combat.TryGetBossWarning(out _))y=140;
+            ColorRect(anchor.x-4,anchor.y-2,8,4,CropColors[cell.Kind]);
+            Card(x,y,width,height);
+            ColorRect(x+3,y+5,3,34,CropColors[cell.Kind]);
+            DrawCropIcon(sprites.Plant(cell.Kind,cell.Tier,0),x+11,y+11,35);
+            Label(x+55,y+5,width-69,$"{crop.name} · {Tiers[cell.Tier]}",2);
+            string next=cell.Waiting?"출격 대기 · 전선 자리 확인":
+                $"다음 출격 {crop.stages[cell.Tier].produceSeconds*(1-cell.Progress):0.0}초";
+            Label(x+55,y+34,width-69,next,0,Quiet);
+            Meter(x+17,y+51,width-34,4,(float)cell.Progress,CropColors[cell.Kind]);
+            if(saleConfirm)
             {
-                int kind=k;
-                ActionButton("replace"+k,23+k*112,504,106,25,$"{Rules.crops[k].name} [{k+1}]",
-                    ()=>QuoteReplacement(kind),k!=old.Kind,replacementKind==k,k==old.Kind?"이미 심긴 작물입니다.":null,true);
+                Label(x+17,y+60,width-34,$"{sale.Refund} 잎 환급 · 진행 소멸 · 출격 병력 유지",0,Alert);
+                int after=Plots.Leaf+sale.Refund;
+                int minimum=Rules.crops[0].cost[0];
+                foreach(var seed in Rules.crops)minimum=Mathf.Min(minimum,seed.cost[0]);
+                string warning=after<minimum?$"판매 뒤 {after} 잎 · 새 파종은 최소 {minimum} 잎":
+                    $"판매 뒤 {after} 잎 · 같은 씨앗 {crop.cost[0]} 잎";
+                Label(x+17,y+78,width-34,warning,0,after<crop.cost[0]?Alert:Quiet);
+                ActionButton("plantSellConfirm",x+17,y+100,114,23,"판매 확정",()=>ConfirmSale(i));
+                ActionButton("plantSellCancel",x+137,y+100,110,23,"취소",()=>saleConfirm=false,true,false,null,true);
+                return;
             }
-            bool can=quoted && Plots.Leaf>=deal.Net;
-            if(quoted)
-            {
-                Label(458,479,481,$"비용 {deal.Cost} · 환급 {deal.Refund} · 순지출 {deal.Net} · 잔액 {Plots.Leaf-deal.Net}",0,can?Ink:Alert);
-                Label(458,499,237,deal.WasWaiting?"대기 취소 · 기존 병력 유지":$"진행 {deal.LostProgress:P0} 소멸 · 기존 병력 유지",0,Alert);
-                Label(458,514,233,$"첫 출격 {deal.FirstDeploymentSeconds:0.#}초 후",0,Quiet);
-            }
-            else Label(458,481,479,"기존 출격 병력 유지 · 선택하면 다음 성장 단계와 비용을 표시",0,Quiet);
-            ActionButton("replaceConfirm",696,505,130,25,quoted&&!can?"잎새 부족":"교체 확정 [R]",
-                ConfirmReplacement,can,false,"기존 생산 진행률을 잃고 교체 비용이 반영됩니다.");
-            ActionButton("replaceCancel",832,505,107,25,"취소 [Esc]",()=>CancelManagement(),true,false,"비용 없이 견적을 닫습니다.",true);
+            bool max=cell.Tier==2;
+            int cost=max?0:crop.cost[cell.Tier+1];
+            bool afford=Plots.Leaf>=cost;
+            string benefit=max?AbilityName(cell.Kind):$"강화 후 HP {crop.stages[cell.Tier+1].hp:0} · 피해 {crop.stages[cell.Tier+1].damage:0}";
+            Label(x+17,y+60,width-34,benefit,0,Quiet);
+            ActionButton("plantSell",x+17,y+83,97,24,$"판매  +{sale.Refund}",()=>saleConfirm=true,true,false,
+                "판매하면 이 밭의 진행과 대기만 취소됩니다.",true);
+            ActionButton("plantGrow",x+120,y+83,127,24,max?"최대 단계":!afford?$"잎새 {cost} 필요":$"강화 · {cost} 잎",()=>Grow(i),
+                !max && afford,false,"강화는 기존의 생산 진행률을 유지합니다.");
+        }
+
+        void DrawSeedCursor()
+        {
+            var cursor=InterfacePointer;
+            int cell=BedNumber(PointerTarget);
+            string reason=BlockedDrop(cell);
+            if(reason==null)OutlineTarget("bed"+cell,new Color32(255,235,154,255));
+            else if(cell>=0)OutlineTarget("bed"+cell,new Color32(211,111,82,255));
+            float x=Mathf.Clamp(cursor.x+13,11,806),y=Mathf.Clamp(cursor.y-46,64,DockY-44);
+            ColorRect(x+2,y+3,137,42,new Color32(48,43,31,105));
+            ColorRect(x,y,137,42,new Color32(74,60,40,255));
+            ColorRect(x+1,y+1,135,38,new Color32(251,236,196,255));
+            DrawCropIcon(sprites.Plant(seedDrag,0,0),x+5,y+3,29);
+            Label(x+39,y+2,91,$"{Rules.crops[seedDrag].name} · {Rules.crops[seedDrag].cost[0]} 잎",0);
+            Label(x+39,y+21,93,reason==null?"✓ 파종 가능":DropHint(reason),0,reason==null?Moss:Alert);
         }
 
         void DrawWard()
@@ -342,7 +293,7 @@ namespace FarmCuisine
             if(forecast==null)
             {
                 Label(416,179,293,Combat.NextWaveIn<0?"마지막 공세 · 남은 해충 "+Combat.AliveEnemies:
-                    $"다음 공세 {Mathf.CeilToInt(Combat.NextWaveIn)}초 후 · 세부 예보는 25초 전",0,Quiet);
+                    $"다음 공세 {Mathf.CeilToInt(Combat.NextWaveIn)}초 후 · 세부 예보는 35초 전",0,Quiet);
                 return;
             }
             int mask=0,shown=0;
@@ -424,12 +375,11 @@ namespace FarmCuisine
             ColorRect(151,86,658,4,Combat.Won?Moss:Alert);
             Label(170,101,620,Combat.Won?"저장고를 지켰습니다":"저장고가 무너졌습니다",2,Combat.Won?Green:Alert);
             Label(171,139,616,$"{(Combat.Won?"승리":"패배")}   ·   {Clock()}   ·   {Combat.Wave}/{Rules.waves.Length}공세",1,Quiet);
-            int total=0,loss=0,highestLoss=0;
+            int total=0,loss=0;
             for(int k=0;k<4;k++)
             {
                 total+=CropProduction(k);
                 loss+=Combat.CropDeaths[k];
-                if(Combat.CropDeaths[k]>Combat.CropDeaths[highestLoss])highestLoss=k;
             }
             SummaryNumber(170,"저장고",$"{Mathf.CeilToInt(Combat.Hp)} HP");
             SummaryNumber(328,"출격 / 손실",$"{total} / {loss}기");
@@ -440,9 +390,9 @@ namespace FarmCuisine
             {
                 Label(171,241,611,$"잎새  획득 {Plots.Earned} · 지출 {Plots.Spent} · 환급 {Plots.Refunded}",1);
                 Label(171,270,611,$"긴급 방호 {Combat.WardUses}회 · 막은 피해 {Combat.WardPrevented:0.#}    /    최대 동시 아군 {Combat.PeakAllies}기",0,Quiet);
-                string lesson=total==0?"출격한 아군이 없습니다. 다음 경기에는 첫 공세 전에 빈 밭을 심어 보세요.":
-                    loss>0?$"손실이 가장 컸던 작물은 {Rules.crops[highestLoss].name}입니다 · {Combat.CropDeaths[highestLoss]}기":
-                    $"아군 {Combat.AliveAllies}기가 전투 종료까지 살아남았습니다.";
+                string lesson=total==0?"출격한 아군이 없습니다. 첫 공세 전에 빈 밭에 씨앗을 심어 보세요.":
+                    firstVaultHit>=0?$"{firstVaultHitWave}공세 {FormatClock(firstVaultHit)}에 저장고가 처음 타격받았습니다. 공세 예고와 전열 출격 시간을 확인해 보세요.":
+                    $"저장고 피해 없음 · 아군 {Combat.AliveAllies}기가 살아남았습니다.";
                 Label(171,302,611,lesson,0,Quiet);
                 for(int i=0;i<Plots.Cells.Length;i++)
                 {
@@ -485,7 +435,8 @@ namespace FarmCuisine
             }
         }
 
-        string Clock()=>$"{(int)Combat.Time/60}:{(int)Combat.Time%60:00}";
+        string Clock()=>FormatClock(Combat.Time);
+        static string FormatClock(double time)=>$"{(int)time/60}:{(int)time%60:00}";
 
         string AbilityName(int crop)=>crop switch
         {
@@ -555,14 +506,13 @@ namespace FarmCuisine
                     continue;
                 }
                 if(cell.Kind<0)continue;
-                Meter(p.x-13,p.y,26,3,(float)cell.Progress,cell.Paused||cell.Waiting?Cream:CropColors[cell.Kind]);
+                Meter(p.x-13,p.y,26,3,(float)cell.Progress,cell.Waiting?Cream:CropColors[cell.Kind]);
                 for(int j=0;j<=cell.Tier;j++)ColorRect(p.x-4+j*4,p.y+5,2,2,CropColors[cell.Kind]);
-                if(cell.Paused)
+                if(cell.Waiting)
                 {
-                    ColorRect(p.x-17,p.y-1,1,5,Cream);
-                    ColorRect(p.x-15,p.y-1,1,5,Cream);
+                    ColorRect(p.x-18,p.y-1,2,6,Cream);
+                    ColorRect(p.x-22,p.y,2,4,Cream);
                 }
-                if(cell.Priority)Stamp("flag",p.x+14,p.y-4,7,Cream);
             }
             if(Combat.Time<12)
             {

@@ -8,7 +8,7 @@ namespace FarmCuisine
     public struct DirectInput
     {
         public Vector2 point, pan, drag;
-        public bool click, cancel, dragHeld;
+        public bool primaryDown, primaryHeld, primaryUp, cancel, dragHeld, focusLost;
         public float wheel;
         public KeyCode key;
 
@@ -20,7 +20,9 @@ namespace FarmCuisine
                 if(UnityEngine.Input.GetKeyDown(key)){pressed=key;break;}
             return new DirectInput {
                 point=UnityEngine.Input.mousePosition,
-                click=UnityEngine.Input.GetMouseButtonDown(0),
+                primaryDown=UnityEngine.Input.GetMouseButtonDown(0),
+                primaryHeld=UnityEngine.Input.GetMouseButton(0),
+                primaryUp=UnityEngine.Input.GetMouseButtonUp(0),
                 cancel=UnityEngine.Input.GetMouseButtonDown(1),
                 dragHeld=UnityEngine.Input.GetMouseButton(2),
                 pan=new Vector2(Held(KeyCode.D,KeyCode.RightArrow)-Held(KeyCode.A,KeyCode.LeftArrow),
@@ -34,8 +36,7 @@ namespace FarmCuisine
         }
 
         static int Held(KeyCode a,KeyCode b)=>UnityEngine.Input.GetKey(a)||UnityEngine.Input.GetKey(b)?1:0;
-        static readonly KeyCode[] Keys={KeyCode.Escape,KeyCode.Home,KeyCode.M,KeyCode.Space,KeyCode.Alpha1,
-                                       KeyCode.Alpha2,KeyCode.Alpha3,KeyCode.Alpha4,KeyCode.E,KeyCode.P,KeyCode.R,KeyCode.T,KeyCode.Q,KeyCode.F};
+        static readonly KeyCode[] Keys={KeyCode.Escape,KeyCode.Home,KeyCode.M,KeyCode.P,KeyCode.F};
     }
 
     public abstract class MapStage : MonoBehaviour
@@ -55,6 +56,11 @@ namespace FarmCuisine
         int routingFrame=-1;
         Rect routedArea;
         bool routingOnly,dragHeld,dragBlocked;
+        bool primaryPressed, primaryCaptured, lostFocus;
+        bool pressInWorld;
+        string pressControl, pressTarget;
+        Rect pressArea;
+        Vector2 pressPoint;
         string hoveredControl,pressedControl;
         float hoveredAt,pressedAt;
         GUIStyle major,normal,small,button,number,paragraph;
@@ -82,12 +88,17 @@ namespace FarmCuisine
         protected virtual void NavigationChanged(){}
         protected virtual bool ShowWorldTargetHover=>true;
         protected virtual bool DismissInterface()=>false;
+        protected virtual bool CapturePrimary(string id,Vector2 screen)=>false;
+        protected virtual void ReleaseCapturedPrimary(string target,string blockedReason,Vector2 screen){}
+        protected virtual void CancelCapturedPrimary(string reason){}
+        protected virtual void InterfaceBackdropClicked(){}
         protected bool Painting=>!routingOnly;
         protected Vector2 InterfacePointer=>ScreenToUi(pointer);
         protected bool IsOverInterface(Vector2 point)=>OverUi(point);
         protected bool InterfacePointInWorld(Vector2 point)=>InWorld(UiToScreen(point));
         protected Vector2? WorldPointer=>!overview && !ModalInput && InWorld(pointer) && !OverUi(InterfacePointer)
             ?ScreenToWorld(pointer):null;
+        protected string PointerTarget=>WorldPointer is Vector2 world?Hit(world):null;
         bool InScreen(Vector2 at)=>new Rect(0,0,Screen.width,Screen.height).Contains(at);
         bool InWorld(Vector2 at)=>InScreen(at) && WorldViewport.Contains(at);
         public IReadOnlyDictionary<string,Rect> Targets=>targets;
@@ -216,19 +227,126 @@ namespace FarmCuisine
             hoveredAt=Time.time;
         }
 
+        void OnApplicationFocus(bool focused)
+        {
+            if(!focused && !CropCapture.Active)lostFocus=true;
+        }
+
+        int ControlAt(Vector2 ui)
+        {
+            for(int i=controls.Count-1;i>=0;i--)
+                if(controls[i].rect.Contains(ui))return i;
+            return -1;
+        }
+
+        void StartPrimary(Vector2 ui)
+        {
+            if(primaryPressed)CancelPrimary("new-press");
+            if(!InScreen(pointer))return;
+            primaryPressed=true;
+            pressPoint=pointer;
+            pressArea=Screen.safeArea;
+            int index=ControlAt(ui);
+            pressControl=index<0?null:controls[index].id;
+            primaryCaptured=pressControl!=null && CapturePrimary(pressControl,pointer);
+            pressInWorld=!ModalInput && !OverUi(ui) && InWorld(pointer);
+            pressTarget=pressInWorld && !overview?Hit(ScreenToWorld(pointer)):null;
+            routingFrame=-1;
+        }
+
+        void EndPrimary(Vector2 ui)
+        {
+            if(!primaryPressed)return;
+            RefreshRouting();
+            string initialControl=pressControl, initialTarget=pressTarget;
+            bool captured=primaryCaptured, worldPress=pressInWorld;
+            Vector2 began=pressPoint;
+            ClearPrimary();
+            if(captured)
+            {
+                string blocked=!InScreen(pointer)?"outside":OverUi(ui)?"ui":
+                    !InWorld(pointer)?"letterbox":overview || ModalInput?"mode":null;
+                ReleaseCapturedPrimary(blocked==null?Hit(ScreenToWorld(pointer)):null,blocked,pointer);
+                return;
+            }
+            int index=ControlAt(ui);
+            if(index>=0)
+            {
+                var h=controls[index];
+                if(h.id!=initialControl)return;
+                Debug.Log($"POINTER route=ui id={h.id} enabled={h.enabled}");
+                if(h.enabled && h.handler!=null)
+                {
+                    pressedControl=h.id;
+                    pressedAt=Time.time;
+                    h.handler();
+                }
+                return;
+            }
+            if(ModalInput){Debug.Log("POINTER route=blocked-modal");return;}
+            if(OverUi(ui)){Debug.Log("POINTER route=blocked-ui");InterfaceBackdropClicked();return;}
+            if(!InScreen(pointer)){Debug.Log("POINTER route=outside");return;}
+            if(!InWorld(pointer)){Debug.Log("POINTER route=letterbox");return;}
+            if(!worldPress || (pointer-began).sqrMagnitude>Mathf.Pow(12*UiScale,2))return;
+            var world=ScreenToWorld(pointer);
+            if(overview)
+            {
+                ToggleMap();
+                PlaceCamera(world);
+                Debug.Log($"POINTER route=overview camera={CameraPosition}");
+                return;
+            }
+            if(TargetWorld(world))
+            {
+                Debug.Log($"POINTER route=targeting world={world}");
+                return;
+            }
+            var id=Hit(world);
+            if(initialTarget!=id)return;
+            Debug.Log($"POINTER route=world target={id??"none"} world={world}");
+            SetSelection(id);
+            WorldClicked(id);
+        }
+
+        void ClearPrimary()
+        {
+            routingFrame=-1;
+            primaryPressed=primaryCaptured=pressInWorld=false;
+            pressControl=pressTarget=null;
+        }
+
+        protected void CancelPrimary(string reason)
+        {
+            bool captured=primaryCaptured;
+            ClearPrimary();
+            if(captured)CancelCapturedPrimary(reason);
+        }
+
         protected void PollControls()
         {
             var input=DirectInput.Read();
             pointer=input.point;
             Vector2 ui=InterfacePointer;
             bool holding=input.dragHeld || input.drag!=Vector2.zero;
-            if(input.click || input.cancel || input.wheel!=0 || holding&&!dragHeld || routedArea!=Screen.safeArea)
-                RefreshRouting();
+            if(input.primaryDown || input.primaryUp || input.cancel || input.wheel!=0 ||
+                holding&&!dragHeld || routedArea!=Screen.safeArea)RefreshRouting();
             TrackPointer(ui);
-            if(holding && !dragHeld)dragBlocked=!InWorld(pointer) || OverUi(ui) || ModalInput || overview;
+            if(holding && !dragHeld)dragBlocked=!InWorld(pointer) || OverUi(ui) || ModalInput || overview || primaryPressed;
             dragHeld=holding;
+            if(lostFocus || input.focusLost)
+            {
+                lostFocus=false;
+                CancelPrimary("focus");
+                return;
+            }
+            if(primaryPressed && pressArea!=Screen.safeArea)
+            {
+                CancelPrimary("resize");
+                return;
+            }
             if(input.cancel || input.key==KeyCode.Escape)
             {
+                if(primaryPressed){CancelPrimary(input.cancel?"right":"escape");return;}
                 if(input.key!=KeyCode.Escape && (!InScreen(pointer) || !InWorld(pointer) && !OverUi(ui)))return;
                 routingFrame=-1;
                 if(CancelMode() || DismissInterface())return;
@@ -238,43 +356,18 @@ namespace FarmCuisine
                 else if(!input.cancel)ExitRequested();
                 return;
             }
-            if(input.click)
+            if(primaryPressed && input.key==KeyCode.P)
             {
-                routingFrame=-1;
-                if(!InScreen(pointer)){Debug.Log("POINTER route=outside");return;}
-                for(int i=controls.Count-1;i>=0;i--)
-                {
-                    var h=controls[i];
-                    if(!h.rect.Contains(ui))continue;
-                    Debug.Log($"POINTER route=ui id={h.id} enabled={h.enabled}");
-                    if(h.enabled)
-                    {
-                        pressedControl=h.id;
-                        pressedAt=Time.time;
-                        h.handler();
-                    }
-                    return;
-                }
-                if(ModalInput){Debug.Log("POINTER route=blocked-modal");return;}
-                if(OverUi(ui)){Debug.Log("POINTER route=blocked-ui");return;}
-                if(!InWorld(pointer)){Debug.Log("POINTER route=letterbox");return;}
-                var world=ScreenToWorld(pointer);
-                if(overview)
-                {
-                    ToggleMap();
-                    PlaceCamera(world);
-                    Debug.Log($"POINTER route=overview camera={CameraPosition}");
-                    return;
-                }
-                if(TargetWorld(world))
-                {
-                    Debug.Log($"POINTER route=targeting world={world}");
-                    return;
-                }
-                var id=Hit(world);
-                Debug.Log($"POINTER route=world target={id??"none"} world={world}");
-                SetSelection(id);
-                WorldClicked(id);
+                CancelPrimary("pause");
+                Shortcut(input.key);
+                return;
+            }
+            if(input.primaryDown)StartPrimary(ui);
+            if(input.primaryUp)EndPrimary(ui);
+            if(input.primaryUp || input.primaryDown)return;
+            if(primaryPressed)
+            {
+                if(!input.primaryHeld)CancelPrimary("lost-release");
                 return;
             }
             if(input.key!=KeyCode.None)
@@ -302,6 +395,7 @@ namespace FarmCuisine
                 Vector2 nextScreenCenter=new((Screen.width-nextWidthOnScreen)/2+nextWidthOnScreen*.5f,
                                              (Screen.height-nextHeightOnScreen)/2+nextHeightOnScreen*.5f);
                 var nextCenter=at-(pointer-nextScreenCenter)/(CozyArt.Ppu*nextScale);
+                NavigationChanged();
                 SetView(next,nextCenter,"wheel");
                 return;
             }
@@ -309,7 +403,11 @@ namespace FarmCuisine
             if(input.drag!=Vector2.zero && !dragAllowed)Debug.Log("DRAG route=blocked-ui");
             Vector2 delta=input.pan.normalized*(13f*Time.deltaTime);
             if(dragAllowed)delta-=input.drag/(CozyArt.Ppu*PixelScale);
-            if(delta!=Vector2.zero)PlaceCamera(viewCenter+delta);
+            if(delta!=Vector2.zero)
+            {
+                NavigationChanged();
+                PlaceCamera(viewCenter+delta);
+            }
         }
 
         protected void ToggleMap()
@@ -457,7 +555,7 @@ namespace FarmCuisine
             }
         }
 
-        void OutlineTarget(string id,Color color)
+        protected void OutlineTarget(string id,Color color)
         {
             if(!targets.TryGetValue(id,out var world))return;
             var area=WorldViewport;
@@ -490,11 +588,12 @@ namespace FarmCuisine
         protected void Card(float x,float y,float w,float h)
         {
             BlockUi(x,y,w,h);
-            ColorRect(x+2,y+3,w,h,new Color(.18f,.16f,.10f,.48f));
-            ColorRect(x,y,w,h,new Color32(74,61,43,255));
-            ColorRect(x+1,y+1,w-2,h-2,new Color32(195,160,104,255));
-            ColorRect(x+2,y+2,w-4,h-4,new Color32(247,231,193,255));
-            ColorRect(x+3,y+3,w-6,1,new Color32(255,248,220,255));
+            ColorRect(x+2,y+4,w,h,new Color32(42,44,28,96));
+            ColorRect(x+2,y,w-4,h,new Color32(82,61,41,255));
+            ColorRect(x,y+2,w,h-4,new Color32(82,61,41,255));
+            ColorRect(x+2,y+2,w-4,h-4,new Color32(244,229,192,255));
+            ColorRect(x+3,y+2,w-6,2,new Color32(255,247,219,255));
+            ColorRect(x+2,y+h-5,w-4,3,new Color32(208,180,129,255));
         }
 
         protected void Paragraph(float x,float y,float w,float h,string value,Color? shade=null)
@@ -530,20 +629,22 @@ namespace FarmCuisine
             }
             if(routingOnly)return;
             bool hover=(!ModalInput || ModalControl(id)) && rect.Contains(InterfacePointer);
-            bool pressed=id==pressedControl && Time.time-pressedAt<.13f;
+            bool pressed=enabled && (id==pressControl && primaryPressed && hover ||
+                                      id==pressedControl && Time.time-pressedAt<.10f);
             var edge=active?new Color32(153,101,40,255):new Color32(79,78,55,255);
             Color fill=tile
                 ?!enabled?new Color32(220,207,178,255):active?new Color32(250,222,158,255):hover?new Color32(255,241,201,255):new Color32(236,221,186,255)
                 :!enabled?new Color32(218,205,172,255):active?new Color32(133,81,37,255):pressed?new Color32(35,66,52,255):
                     hover?new Color32(76,128,87,255):new Color32(47,95,68,255);
-            ColorRect(x,y,w,h,edge);
-            ColorRect(x+1,y+1,w-2,h-2,fill);
-            ColorRect(x+2,y+2,w-4,1,new Color(1,1,.75f,pressed?.04f:active?.52f:.23f));
-            if(tile && pressed)ColorRect(x+2,y+h-3,w-4,1,edge);
+            ColorRect(x+1,y+(pressed?1:2),w,h,new Color32(50,48,30,88));
+            ColorRect(x,y+(pressed?1:0),w,h,edge);
+            ColorRect(x+1,y+(pressed?2:1),w-2,h-3,fill);
+            ColorRect(x+2,y+(pressed?2:1),w-4,1,new Color(1,1,.79f,pressed?.06f:active?.52f:.30f));
+            ColorRect(x+1,y+h-3,w-2,2,new Color(.17f,.15f,.08f,pressed?.08f:.19f));
             if(string.IsNullOrEmpty(label))return;
             button.normal.textColor=tile || !enabled?Ink:Cream;
             var content=new GUIContent(label);
-            GUI.Label(rect,content,button);
+            GUI.Label(new Rect(rect.x,rect.y+(pressed?1:-1),rect.width,rect.height),content,button);
         }
 
         protected Vector2 WorldHud(Vector2 at)=>ScreenToUi(WorldToScreen(at));

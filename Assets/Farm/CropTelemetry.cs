@@ -72,10 +72,11 @@ namespace FarmCuisine
                 int choices=0;
                 if(open && plots.Live)
                 {
+                    int available=plots.Leaf;
+                    if(plots.TryQuoteSale(i,out var sale))available+=sale.Refund;
                     for(int k=0;k<rules.crops.Length;k++)
                     {
-                        if(bed.Kind<0 && plots.Leaf>=rules.crops[k].cost[0] ||
-                           bed.Kind>=0 && plots.TryQuote(i,k,out var quote) && plots.Leaf>=quote.Net)
+                        if(bed.Kind!=k && available>=rules.crops[k].cost[0])
                             choices|=1<<k;
                     }
                 }

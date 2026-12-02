@@ -16,9 +16,12 @@ var ruleBytes=File.ReadAllBytes(ruleFile);
 var ruleSha=Convert.ToHexString(SHA256.HashData(ruleBytes)).ToLowerInvariant();
 using var ruleReader=new StreamReader(new MemoryStream(ruleBytes));
 var rules=JsonSerializer.Deserialize<CropRules>(ruleReader.ReadToEnd(),options);
-var policies=args.Length>2?args[2].Split(','):new[]{"wide","line","rush","focus","adapt","carrot","wheat","empty"};
+var policies=args.Length>2?args[2].Split(','):
+    new[]{"wide","line","rush","focus","adapt","adapt-static","novice","novice2","novice-static","carrot","wheat","empty"};
 if(policies.Any(IsWardTrial)) VerifyWardTransactions(rules);
 VerifyGroupPressure(rules);
+VerifyAttackProbe(rules);
+VerifyRearRecovery(rules);
 var results=new List<object>();
 using var raw=args.Length>3?File.CreateText(args[3]):null;
 int match=0;
@@ -28,7 +31,7 @@ for(int variant=0;variant<(name=="empty"?1:3);variant++)
     var plots=new CropPlots(rules);
     plots.Start();
     bool wardTrial=IsWardTrial(name);
-    var policy=new CropPolicy(wardTrial?"wide":name=="adapt-emergency"?"adapt":name,variant);
+    var policy=new CropPolicy(wardTrial?"wide":name,variant);
     var investments=new List<object>();
     var samples=new List<object>();
     var clock=new List<double>();
@@ -36,8 +39,9 @@ for(int variant=0;variant<(name=="empty"?1:3);variant++)
     var rewarded=new HashSet<int>();
     var starts=new double[rules.waves.Length];
     var ends=new double[rules.waves.Length];
-    int produced=0,waiting=0;
-    double firstDeploy=-1,next=variant*.04,firstMature=-1,emergencyAt=275;
+    int produced=0,waiting=0,peakEnemy=0,capRun=0,maxCapRun=0,lateCap=0,lateActive=0;
+    int[] capTicks=new int[rules.waves.Length+1],activeTicks=new int[rules.waves.Length+1];
+    double firstDeploy=-1,next=policy.FirstDecision,firstMature=-1;
     double wardObservedAt=-1, wardDecisionAt=-1;
     int wardWarning=0, wardLeaf=0;
     CropCombat combat=null;
@@ -62,41 +66,44 @@ for(int variant=0;variant<(name=="empty"?1:3);variant++)
     }
     Func<string> blockReason=telemetry==null?null:()=>telemetry.DeploymentBlockReason;
     (int cell,int order) pending=(-1,-1);
-    int due=-1;
+    int due=-1,saleDue=-1,soldKind=-1,saleRefund=0;
     for(int step=0;step<60*460 && !combat.Won && !combat.Lost;step++)
     {
+        if(step==saleDue)
+        {
+            if(!plots.TrySell(pending.cell,out var sale))
+                throw new InvalidOperationException("The observed sale could not be confirmed.");
+            soldKind=sale.Kind;
+            saleRefund=sale.Refund;
+            saleDue=-1;
+        }
         if(step==due)
         {
             var (cell,order)=pending;
             var before=plots.Cells[cell];
-            int prior=before.Kind,startLeaf=plots.Leaf;
-            bool ok=order switch{4=>plots.Grow(cell),5=>plots.TogglePriority(cell),6=>plots.TogglePause(cell),
-                >=10=>plots.TryReplace(cell,order-10,out _),_=>plots.Plant(cell,order)};
+            int prior=order>=10?soldKind:before.Kind,startLeaf=plots.Leaf;
+            bool ok=order==4?plots.Grow(cell):plots.Plant(cell,order>=10?order-10:order);
             if(ok)
             {
-                policy.Did(cell,order,combat.Time);clock.Add(combat.Time);
-                investments.Add(new{t=Math.Round(combat.Time,2),cell,order,prior,kind=before.Kind,tier=before.Tier+1, delta=plots.Leaf-startLeaf});
+                policy.Did(cell,order,combat.Time+1f/60);
+                clock.Add(combat.Time);
+                int delta=plots.Leaf-startLeaf+(order>=10?saleRefund:0);
+                investments.Add(new{t=Math.Round(combat.Time,2),cell,order,prior,kind=before.Kind,tier=before.Tier+1,delta});
                 if(before.Tier==2 && firstMature<0)firstMature=combat.Time;
             }
+            else if(order>=10)throw new InvalidOperationException("The observed new seed could not be planted after a confirmed sale.");
             due=-1;
         }
-        else if(due<0 && combat.Time>=next && name!="empty")
+        else if(step>0 && due<0 && combat.Time>=next && name!="empty")
         {
             next=combat.Time+policy.Interval;
             pending=policy.Plan(rules,plots,combat.Wave,combat.Time);
             telemetry?.Decision(pending.cell,pending.order);
-            if(pending.cell>=0)due=step+(pending.order>=10?47:3);
-        }
-        if(name=="adapt-emergency" && combat.Time>=emergencyAt && combat.AliveAllies<rules.cap &&
-           !(combat.Won || combat.Lost))
-        {
-            for(int c=0;c<plots.ActiveCount;c++)
+            if(pending.cell>=0)
             {
-                var cell=plots.Cells[c];
-                if(cell.Progress<.48 || cell.Progress>.92 || !plots.ProbeExpedite(c,14))continue;
-                emergencyAt=combat.Time+25;clock.Add(combat.Time);
-                investments.Add(new{t=Math.Round(combat.Time,2),cell=c,order=20,kind=cell.Kind,tier=cell.Tier+1,delta=-14});
-                break;
+                // Match the observed capture gesture timing while invoking the domain methods directly.
+                due=step+(pending.order>=10?7:pending.order==4?2:4);
+                if(pending.order>=10)saleDue=step+3;
             }
         }
         if(wardTrial && wardDecisionAt<0 && combat.TryGetBossWarning(out var warning))
@@ -121,7 +128,21 @@ for(int variant=0;variant<(name=="empty"?1:3);variant++)
                 if(!combat.Deploy(type,tier)){waiting++;return false;}
                 produced++;if(firstDeploy<0)firstDeploy=combat.Time;return true;
             },blockReason);
-        if(!combat.Won && !combat.Lost)telemetry?.Sample();
+        if(!combat.Won && !combat.Lost)
+        {
+            bool capped=combat.AliveAllies>=rules.cap;
+            activeTicks[combat.Wave]++;
+            if(capped)capTicks[combat.Wave]++;
+            if(combat.Time>=130)
+            {
+                lateActive++;
+                if(capped)lateCap++;
+            }
+            capRun=capped?capRun+1:0;
+            maxCapRun=Math.Max(maxCapRun,capRun);
+            peakEnemy=Math.Max(peakEnemy,combat.AliveEnemies);
+            telemetry?.Sample();
+        }
         if(step%600==0)
         {
             var front=combat.Pawns.Where(p=>p.Hp>0 && !p.Enemy).Select(p=>p.At.x).DefaultIfEmpty(0).Max();
@@ -143,6 +164,7 @@ for(int variant=0;variant<(name=="empty"?1:3);variant++)
         peak=combat.PeakAllies,mean=Math.Round(combat.MeanAllies,2),firstDeploy=Math.Round(firstDeploy,2),
         firstContact=Math.Round(combat.FirstContact,2),firstMature=Math.Round(firstMature,2),regions,
         longestOrderGap=Math.Round(idle,2),longestQuietWaveGap=Math.Round(quiet,2),starts,ends, investments,samples,cueCounts,
+        counts=new{peakEnemy,capTicks,activeTicks,lateCap,lateActive,maxCapRun},
         ward=new{used=combat.WardUses,prevented=combat.WardPrevented,decision=wardDecisionAt,warning=wardWarning,leaf=wardLeaf}});
     Console.WriteLine($"{name,-7} {variant} {status,-7} t={combat.Time:F2} hp={combat.Hp:F0} kills={combat.Kills} leaf={plots.Leaf} idle={idle:F1} quiet={quiet:F1} ops={string.Join("/",regions)} layout={layout}");
 }
@@ -183,6 +205,39 @@ static void VerifyWardTransactions(CropRules rules)
 }
 
 static bool IsWardTrial(string name)=>name is "ward" or "ward-good" or "ward-none" or "ward-miss";
+
+static void VerifyAttackProbe(CropRules rules)
+{
+    var cues=new List<BattleCue>();
+    var combat=new CropCombat(rules,cues.Add);
+    for(int crop=0;crop<rules.crops.Length;crop++)
+    for(int tier=0;tier<rules.crops[crop].stages.Length;tier++)
+    {
+        var (ally,enemy)=combat.StartAttackProbe(crop,tier);
+        cues.Clear();
+        Check(ally.Kind==crop*3+tier && ally.MaxHp==rules.crops[crop].stages[tier].hp &&
+              ally.Id!=enemy.Id && !ally.Enemy && enemy.Enemy,"Attack probe uses the real crop and enemy profiles.");
+        for(int i=0;i<300 && combat.DamageDealt[crop]<=0;i++)combat.Tick(1f/60);
+        Check(combat.DamageDealt[crop]>0,
+              $"No real hit for crop {crop}, tier {tier}: ally {ally.At}/{ally.State}, enemy {enemy.At}/{enemy.State}, attempts {combat.AttackStarts}.");
+        var hit=cues.FirstOrDefault(c=>c.Key=="attack_hit" && c.UnitId==ally.Id);
+        int start=cues.FindIndex(c=>c.Key=="attack_start" && c.ActionId==hit.ActionId);
+        int release=cues.FindIndex(c=>c.Key=="attack_release" && c.ActionId==hit.ActionId);
+        Check(hit.ActionId>0 && hit.TargetId>0 && hit.Value>0 && start>=0 && release>start,
+              $"Missing linked windup, release or hit for crop {crop}, tier {tier}.");
+    }
+}
+
+static void VerifyRearRecovery(CropRules rules)
+{
+    var combat=new CropCombat(rules,null);
+    var (ally,enemy)=combat.StartAttackProbe(1,2);
+    ally.At=ally.Next=ally.MoveGoal=new Vector2(CropCombat.FriendlyX,CropCombat.LaneY);
+    enemy.At=enemy.Next=enemy.MoveGoal=new Vector2(CropCombat.FriendlyX-5.4f,CropCombat.LaneY);
+    for(int tick=0;tick<480 && combat.DamageDealt[1]<=0;tick++)combat.Tick(1f/60);
+    Check(combat.DamageDealt[1]>0 && ally.At.x<CropCombat.FriendlyX,
+        "A newly deployed reserve pursues and hits a live intruder behind the rally.");
+}
 
 static void VerifyGroupPressure(CropRules source)
 {

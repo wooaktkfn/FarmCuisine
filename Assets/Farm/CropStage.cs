@@ -23,7 +23,7 @@ namespace FarmCuisine
             State!=Phase.Battle?"전투 중 사용":
             Paused?"일시정지":
             Overview?"지도 보기":
-            replacementBed>=0?"교체 중":
+            seedDrag>=0?"파종 중":
             Combat.WardCooldownRemaining>0 || Combat.WardRemaining>0?"재사용 대기":
             Plots.Leaf<Rules.wardCost?"잎새 부족":null;
         public int MatchNumber {get;private set;}
@@ -55,8 +55,9 @@ namespace FarmCuisine
         float leafAt;
         Vector2 leafPosition;
         double capReport;
-        int seedMode=-1;
-        Sprite shotSprite;
+        double firstVaultHit;
+        int firstVaultHitWave;
+        bool attackProbe;
 
         static Vector2 Bed(int i)=>new(-12+(i%4)*3,8-(i/4)*3);
         int Picked=>Selected!=null && Selected.StartsWith("bed",StringComparison.Ordinal)?Selected[3]-'0':-1;
@@ -70,12 +71,12 @@ namespace FarmCuisine
             Audio=gameObject.AddComponent<CropAudio>();
             sprites=new CropSprites();
             effects=new CropEffects(CreateView);
-            shotSprite=Sprite.Create(Texture2D.whiteTexture,new Rect(0,0,1,1),new(.5f,.5f),16);
             rulesSource=Resources.Load<TextAsset>("Crop07/Rules");
             Rules=JsonUtility.FromJson<CropRules>(rulesSource.text);
             int diagnostic=CropCapture.DiagnosticCount;
             if(diagnostic>0)
             {
+                Rules.cap=Math.Max(Rules.cap,diagnostic);
                 Rules.waves=new[]{new CropWave{at=8,name="스트레스 진단",groups=new[]{
                     new CropGroup{enemy=0,count=diagnostic,offset=0,interval=.05f}
                 }}};
@@ -114,10 +115,12 @@ namespace FarmCuisine
             EndTelemetry("RESTART");
             ClearCombatVisuals();
             ResetManagement();
+            forecastOpen=hintDismissed=false;
             pendingLeaves=0;leafAt=0;stressLaunched=0;stressPeak=0;
+            firstVaultHit=-1;firstVaultHitWave=0;
             Plots.Reset();
             Combat.Reset();
-            State=Phase.Preparation;Paused=false;restartConfirm=false;seedMode=-1;accumulator=0;depotFlash=0;capReport=0;
+            State=Phase.Preparation;Paused=false;restartConfirm=false;attackProbe=false;accumulator=0;depotFlash=0;capReport=0;
             Audio.StopEffects();Audio.SetTension(0);
             SetSelection(null);
             Array.Clear(produced,0,produced.Length);
@@ -125,7 +128,7 @@ namespace FarmCuisine
             Array.Clear(bedFx,0,bedFx.Length);
             Array.Clear(bedHarvest,0,bedHarvest.Length);
             Array.Fill(lastGrow,-100);
-            notice="전투를 시작하면 잎새로 밭에 작물을 심을 수 있습니다.";
+            notice="카드를 빈 밭에 끌어다 놓으세요.";
             Debug.Log($"PREP scene={gameObject.scene.handle} next={MatchNumber+1} leaf={Plots.Leaf} plots=8_empty hp={Combat.Hp:F0} units={Combat.AliveAllies} shots={Combat.Shots.Count} t={Combat.Time:F2}");
         }
 
@@ -136,7 +139,7 @@ namespace FarmCuisine
             Plots.Start();
             State=Phase.Battle;
             var args=Environment.GetCommandLineArgs();
-            if(telemetry==null && (Array.IndexOf(args,"-cropTelemetry")>=0 ||
+            if(!CropCapture.AttackDiagnostic && telemetry==null && (Array.IndexOf(args,"-cropTelemetry")>=0 ||
                 CropCapture.Active && Array.IndexOf(args,"-cropRealtime")<0))
             {
                 using var hash=SHA256.Create();
@@ -145,7 +148,7 @@ namespace FarmCuisine
                 deploymentBlockReason=()=>telemetry.DeploymentBlockReason;
             }
             telemetry?.Start(MatchNumber,observedRulesSha,CropCapture.DiagnosticCount>0);
-            notice="빈 밭을 선택한 뒤 작물을 심으세요. 첫 침입은 오른쪽에서 옵니다.";
+            notice="카드를 빈 밭에 끌어 놓으세요. 감자와 밀을 함께 심으면 전열과 후열을 맡습니다.";
             Audio.Play("start");
             effects.Ring(Rally,.9f,new(235,199,111,255),.58f);
             Debug.Log($"START match={MatchNumber} scene={gameObject.scene.handle} leaf={Plots.Leaf} hp={Combat.Hp:F0} t={Combat.Time:F2}");
@@ -154,6 +157,8 @@ namespace FarmCuisine
         void Pause()
         {
             if(State!=Phase.Battle)return;
+            CancelPrimary("pause");
+            ClosePlotPopup();
             CancelWardTargeting("pause");
             Paused=!Paused;restartConfirm=false;Audio.Play("ui");
             telemetry?.Pause(Paused);
@@ -167,22 +172,15 @@ namespace FarmCuisine
                 notice="긴급 방호 조준을 취소했습니다.";
                 return true;
             }
-            if(CancelManagement())return true;
+            if(ClosePlotPopup())return true;
             if(restartConfirm){restartConfirm=false;return true;}
             if(Paused){Pause();return true;}
-            if(seedMode<0)return false;
-            seedMode=-1;notice="연속 파종을 취소했습니다.";return true;
+            return false;
         }
         protected override void ExitRequested(){ if(State==Phase.Battle)Pause(); }
-        protected override void SelectionChanged(string id)
-        {
-            ManagementSelectionChanged(id);
-            if(id!=null)Audio.Play("select");
-        }
         protected override void WorldClicked(string id)
         {
-            if(State!=Phase.Battle || Paused || seedMode<0 || Picked<0)return;
-            if(Plots.Cells[Picked].Kind<0)Plant(Picked,seedMode);
+            OpenPlotPopup(id);
         }
 
         protected override bool TargetWorld(Vector2 at)
@@ -195,38 +193,21 @@ namespace FarmCuisine
         protected override void NavigationChanged()
         {
             CancelWardTargeting("camera");
-            CancelManagement();
-            seedMode=-1;
+            ClosePlotPopup();
         }
 
         protected override void Shortcut(KeyCode key)
         {
             if(key==KeyCode.P){Pause();return;}
             if(key==KeyCode.F){ToggleWardTargeting();return;}
-            if(State!=Phase.Battle || Paused)return;
-            if(WardTargeting)return;
-            if(ManagementShortcut(key))return;
-            if(key>=KeyCode.Alpha1 && key<=KeyCode.Alpha4)Choose((int)key-(int)KeyCode.Alpha1);
-            if((key==KeyCode.E || key==KeyCode.Space) && Picked>=0)Grow(Picked);
-        }
-
-        void Choose(int kind)
-        {
-            if(State!=Phase.Battle || Paused)return;
-            CancelWardTargeting("sow");
-            int i=Picked;
-            if(i>=0 && !Plots.IsAvailable(i)){Reject(LockedReason(i));return;}
-            seedMode=kind;
-            notice=Rules.crops[kind].name+" 연속 파종 · 빈 밭을 클릭하세요.";
-            if(i>=0 && Plots.Cells[i].Kind<0)Plant(i,kind);
-            else Audio.Play("ui");
         }
 
         void ToggleWardTargeting()
         {
             if(WardTargeting){CancelMode();return;}
             if(!CanTargetWard){WardRejected(WardUnavailableReason);return;}
-            seedMode=-1;
+            ClosePlotPopup();
+            forecastOpen=false;
             WardTargeting=true;
             Audio.Play("ui");
             Debug.Log($"WARD_TARGETING active=True reason=aim leaf={Plots.Leaf} t={Combat.Time:F2}");
@@ -262,24 +243,19 @@ namespace FarmCuisine
             notice=label;Audio.Play("reject");
             Debug.Log($"REJECT {label} t={Combat.Time:F2} leaf={Plots.Leaf}");
         }
-        void Plant(int i,int kind)
+        bool Plant(int i,int kind)
         {
-            if(!Plots.IsAvailable(i)){Reject(LockedReason(i));return;}
-            if(!Plots.Plant(i,kind))
-            {
-                Reject(Plots.Cells[i].Kind>=0?"이미 작물이 있는 밭입니다.":"잎새가 부족합니다.");
-                return;
-            }
+            if(!Plots.Plant(i,kind))return false;
             bedFx[i]=.33f;
             notice=Rules.crops[kind].name+" 씨앗을 심었습니다.";
             Audio.Play("plant");
             effects.Spray(Bed(i),new(154,107,77,255),10,.36f,2.4f);
             Debug.Log($"PLANT match={MatchNumber} slot={i} crop={kind} tier=1 cost={Rules.crops[kind].cost[0]} leaf={Plots.Leaf} t={Combat.Time:F2}");
+            return true;
         }
         void Grow(int i)
         {
-            CancelWardTargeting("grow");
-            seedMode=-1;
+            if(State!=Phase.Battle || Paused || i!=plotPopup || saleConfirm)return;
             if(!Plots.IsAvailable(i)){Reject(LockedReason(i));return;}
             var cell=Plots.Cells[i];
             if(Combat.Time-lastGrow[i]<.28){Reject("성장 동작이 끝난 뒤 다시 시도하세요.");return;}
@@ -330,6 +306,8 @@ namespace FarmCuisine
         {
             effects.Actors=Combat.AliveAllies+Combat.AliveEnemies;
             var at=cue.At;
+            effects.AttackCue(cue);
+            Audio.PlayAttack(cue);
             switch(cue.Key)
             {
                 case "reward":
@@ -339,8 +317,11 @@ namespace FarmCuisine
                     break;
                 case "shield": case "charge": case "pierce": case "burn": case "impact":
                     effects.Ability(cue.Key,at,cue.Origin,cue.Radius);break;
-                case "melee": effects.Spray(at+Vector2.up*.42f,new(246,228,173,255),4,.17f,2.05f);break;
+                case "melee":
+                    if(cue.Kind>=12)effects.Spray(at+Vector2.up*.42f,new(246,228,173,255),4,.17f,2.05f);
+                    break;
                 case "splash":
+                    if(cue.Kind>=0 && cue.Kind<12)break;
                     effects.ClearWarning(cue.ActionId);
                     effects.Ring(at,Mathf.Max(.78f,cue.Radius),new(246,135,72,255),.28f);
                     effects.Spray(at,new(188,75,68,255),12,.34f,2.35f);break;
@@ -367,6 +348,11 @@ namespace FarmCuisine
                 case "death":
                     effects.Spray(at,cue.Kind<12?CropColors[Mathf.Clamp(cue.Kind/3,0,3)]:new(171,104,117,255),7,.34f,2.1f);break;
                 case "base":
+                    if(firstVaultHit<0)
+                    {
+                        firstVaultHit=Combat.Time;
+                        firstVaultHitWave=Combat.Wave;
+                    }
                     depotFlash=.29f;effects.Spray(Depot,new(217,137,82,255),14,.44f,2.45f);
                     Float(Depot+Vector2.up,"-"+cue.Amount+" HP",new Color32(255,173,148,255),.8f);break;
                 case "enemy": effects.Spray(at,new(171,114,98,255),5,.36f,1.5f);break;
@@ -382,21 +368,36 @@ namespace FarmCuisine
                 "telegraph"=>"boss","telegraph_rear"=>"wave","splash_rear" or "shell_splash"=>"shell",
                 "enemy" or "wave_end" or "reward" or "ignite" or "charge_ready" or "spawn_wait" or "telegraph_cancel" or "boss_hit"=>null,
                 "ward_block" or "ward_end"=>null,
+                "attack_start" or "attack_release" or "attack_hit" or "attack_miss" or "attack_cancel" or "burn_refresh" or "burn_end"=>null,
+                "melee" or "ranged" or "splash" when cue.Kind>=0 && cue.Kind<12=>null,
                 "miss"=>"whiff",_=>cue.Key
             };
             if(sound!=null)Audio.Play(sound,at);
             if(CropCapture.Active && (cue.Key!="hit" || cue.UnitId%5==0))
-                Debug.Log($"CUE match={MatchNumber} key={cue.Key} id={cue.UnitId} kind={cue.Kind} amount={cue.Amount} x={at.x:F2} y={at.y:F2} leaf={Plots.Leaf} wave={Combat.Wave} t={Combat.Time:F2} action_id={cue.ActionId} value={cue.Value:F4} related_action_id={cue.RelatedActionId}");
+                Debug.Log(FormattableString.Invariant($"CUE match={MatchNumber} key={cue.Key} id={cue.UnitId} kind={cue.Kind} amount={cue.Amount} x={at.x:F3} y={at.y:F3} leaf={Plots.Leaf} wave={Combat.Wave} t={Combat.Time:F4} action_id={cue.ActionId} target_id={cue.TargetId} capture_frame={CropCapture.CurrentFrame} origin_x={cue.Origin.x:F3} origin_y={cue.Origin.y:F3} radius={cue.Radius:F3} duration={cue.Duration:F4} value={cue.Value:F4} related_action_id={cue.RelatedActionId}"));
+        }
+
+        public void BeginAttackProbe(int crop,int tier)
+        {
+            if(!CropCapture.AttackDiagnostic || State!=Phase.Battle || Paused)return;
+            attackProbe=true;
+            ClearCombatVisuals();
+            floating.Clear();
+            var pair=Combat.StartAttackProbe(crop,tier);
+            Debug.Log($"ATTACK_PROBE crop={crop} tier={tier} ally={pair.ally.Id} enemy={pair.enemy.Id}");
         }
 
         void Resolve()
         {
             CancelWardTargeting("result");
             Plots.Finish();
-            State=Phase.Result;seedMode=-1;SetSelection(null);
+            CancelPrimary("result");
+            ClosePlotPopup();
+            State=Phase.Result;SetSelection(null);
             telemetry?.End(Combat.Won?"WIN":"LOSS");
             notice=Combat.Won?"저장고를 지켰습니다.":"저장고가 무너졌습니다.";
             Debug.Log($"RESULT match={MatchNumber} win={Combat.Won} scene={gameObject.scene.handle} t={Combat.Time:F2} hp={Combat.Hp:F1} kills={Combat.Kills} earned={Plots.Earned} spent={Plots.Spent} refunded={Plots.Refunded} leaf={Plots.Leaf} peak={Combat.PeakAllies} mean={Combat.MeanAllies:F2} contact={Combat.FirstContact:F2}");
+            Debug.Log(FormattableString.Invariant($"VAULT_SUMMARY match={MatchNumber} first_hit={firstVaultHit:F4} wave={firstVaultHitWave}"));
             LogManagementResult();
             Debug.Log($"WARD_RESULT match={MatchNumber} used={Combat.WardUses} prevented={Combat.WardPrevented:F4}");
             if(CropCapture.DiagnosticCount>0)Debug.Log($"STRESS_RESULT simultaneous={stressPeak} deployed={stressLaunched} allies={Combat.AliveAllies} enemies={Combat.AliveEnemies}");
@@ -417,6 +418,7 @@ namespace FarmCuisine
                     if(stressLaunched<CropCapture.DiagnosticCount && Combat.Deploy(stressLaunched%4,2))stressLaunched++;
                     Combat.Tick(tick);
                     if(CropCapture.DiagnosticCount>0)stressPeak=Math.Max(stressPeak,Combat.AliveAllies+Combat.AliveEnemies);
+                    if(attackProbe)continue;
                     if(Combat.Won || Combat.Lost)Resolve();
                     else
                     {
@@ -474,7 +476,7 @@ namespace FarmCuisine
                     var shadow=GroundShadow(pawn.At,pawn.Radius*2.25f,.62f);
                     visuals.Add(pawn.Id,views=(body,shadow));
                 }
-                views.body.sprite=sprites.Unit(pawn.Kind,pawn.State,pawn.Pose,pawn.Kind<12 && pawn.Kind%3==2 && pawn.State=="attack");
+                views.body.sprite=sprites.Unit(pawn.Kind,pawn.State,pawn.Pose);
                 views.body.transform.position=CozyArt.Snap(pawn.At);
                 views.body.sortingOrder=CozyArt.Order(pawn.At.y)+50;
                 views.body.flipX=pawn.Enemy?!pawn.FacingLeft:pawn.FacingLeft;
@@ -482,6 +484,7 @@ namespace FarmCuisine
                     pawn.Kind==14 && pawn.Splash>0?new Color(1,.84f,.67f):Color.white;
                 views.shadow.transform.position=CozyArt.Snap(pawn.At+new Vector2(.06f,-.08f));
                 views.shadow.enabled=pawn.State!="death";
+                effects.FollowBurn(pawn);
             }
             stale.Clear();
             foreach(var item in visuals)if(!seen.Contains(item.Key))stale.Add(item.Key);
@@ -492,11 +495,12 @@ namespace FarmCuisine
                 seen.Add(ball.Id);
                 if(!shots.TryGetValue(ball.Id,out var picture))
                 {
-                    picture=CreateView("Wheat kernel "+ball.Id);picture.sprite=shotSprite;
-                    picture.color=new Color32(255,219,111,255);picture.sortingOrder=230;
-                    picture.transform.localScale=new Vector3(5,3,1);shots.Add(ball.Id,picture);
+                    picture=CreateView("Wheat kernel "+ball.Id);picture.sprite=sprites.WheatKernel(ball.Owner.Kind%3);
+                    picture.sortingOrder=230;
+                    shots.Add(ball.Id,picture);
                 }
                 picture.transform.position=CozyArt.Snap(ball.At);
+                picture.flipX=ball.Direction.x<0;
             }
             stale.Clear();
             foreach(var item in shots)if(!seen.Contains(item.Key))stale.Add(item.Key);

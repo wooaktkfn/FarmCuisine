@@ -10,6 +10,7 @@ namespace FarmCuisine
         const string NewAudio = "Crop08/Audio/";
         const int GeneralCount = 10;
         const int VoiceCount = 12;
+        static readonly string[] AttackCues={"attack_potato","attack_carrot","attack_wheat","attack_pepper"};
 
         sealed class Cue
         {
@@ -112,6 +113,12 @@ namespace FarmCuisine
             Register("priority", .14f, .51f, 1, NewAudio);
             Register("impact", .09f, .35f, 0, NewAudio);
             Register("ward_start", .15f, .73f, 2, NewAudio, "shield");
+            Register("sell", .16f, .63f, 1, NewAudio, "replace");
+            Register("cancel", .18f, .23f, 0, BaseAudio, "reject");
+            Register(AttackCues[0], .114f, .44f, 0);
+            Register(AttackCues[1], .114f, .43f, 0);
+            Register(AttackCues[2], .115f, .45f, 0);
+            Register(AttackCues[3], .145f, .55f, 1);
 
             Debug.Log($"CROP_AUDIO_READY cues={cues.Count} voices={VoiceCount} music={calm.clip!=null && surge.clip!=null} engine={AudioSettings.outputSampleRate}/{AudioSettings.speakerMode} routing=Master+BGM+SFX loop={calm.clip?.length:F2}s");
         }
@@ -161,7 +168,16 @@ namespace FarmCuisine
             cues.Add(name, new Cue { clips=takes, interval=interval, gain=gain, priority=priority });
         }
 
-        public void Play(string key,Vector2? world=null)
+        public void PlayAttack(BattleCue cue)
+        {
+            if(cue.Key!="attack_release" || (uint)cue.Kind>=12)return;
+            int tier=cue.Kind%3;
+            Play(AttackCues[cue.Kind/3],cue.Origin,1-.075f*tier,.88f+.06f*tier);
+        }
+
+        public void Play(string key,Vector2? world=null) => Play(key,world,1,1);
+
+        void Play(string key,Vector2? world,float pitch,float gain)
         {
             if(captureRequested && (capture==null || !capture.Ready)) return;
             if(!cues.TryGetValue(key, out var cue)) return;
@@ -174,13 +190,13 @@ namespace FarmCuisine
             AudioSource source = voices[slot];
             source.Stop();
             source.clip = cue.clips[variation.Next(cue.clips.Length)];
-            source.pitch = (float)(.975 + variation.NextDouble() * .05);
+            source.pitch = pitch*(float)(.975 + variation.NextDouble() * .05);
             source.priority = 128 - 24 * cue.priority;
             Vector2 delta=world.HasValue && listenerPosition!=null?world.Value-(Vector2)listenerPosition.position:Vector2.zero;
             bool positional=world.HasValue && cue.priority<2;
             source.panStereo=positional?Mathf.Clamp(delta.x/25,-.58f,.58f):0;
             float distanceGain=positional?Mathf.Lerp(1,.56f,Mathf.InverseLerp(9,30,delta.magnitude)):1;
-            voiceGains[slot] = cue.gain*distanceGain;
+            voiceGains[slot] = cue.gain*gain*distanceGain;
             voicePriorities[slot] = cue.priority;
             if(cue.priority >= 2) duck = .48f;
             ApplyLevels();

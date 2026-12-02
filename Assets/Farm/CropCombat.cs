@@ -42,7 +42,7 @@ namespace FarmCuisine
         internal float Damage,Speed,Range,Windup,AttackSeconds,ProjectileSpeed,Splash,Armor,HomeY,RallyX;
         internal float SpawnAt,AttackAt=-1000,HitAt=-1000,DeathAt=-1000,ReadyAt,PlanAt,WalkTime,SettleAt;
         internal float ActiveWindup,StandbyY,WarningRadius,AvoidUntil,AvoidSide;
-        internal int Wave,Slot=-1,StandbySlot=-1,BossAttacks,WarningId;
+        internal int Wave,Slot=-1,StandbySlot=-1,BossAttacks,WarningId,AttackActionId,BurnActionId;
         internal CropPawn[] Slots;
         internal float BurnUntil,BurnTick,ChargeTravel;
         internal bool Charging,SpecialReady;
@@ -51,11 +51,15 @@ namespace FarmCuisine
         internal bool RearAttack;
         internal CropPawn Target,Aim,BurnOwner;
         internal Vector2 Next,Nudge,MoveGoal,WarningPoint,ChargeOrigin;
+        internal Vector2 ProgressAnchor,BypassGoal,Intent;
+        internal float ProgressAt,BypassUntil,TurnTime;
+        internal int ProgressTarget;
     }
 
     public sealed class CropShot
     {
         public int Id;
+        internal int ActionId,AimId;
         public Vector2 At;
         internal float Remaining,Damage;
         internal Vector2 Direction,Origin;
@@ -72,6 +76,7 @@ namespace FarmCuisine
         static readonly float[] SlotAngles={0,-.62f,.62f,-1.18f,1.18f};
         readonly float depth;
         readonly CropSpace index=new();
+        CropPawn rearThreat;
         public readonly float[] DamageDealt=new float[4],DamageTaken=new float[4],AbilityContribution=new float[4];
         public readonly int[] CropDeaths=new int[4],AbilityUses=new int[4];
         public readonly int[] CropKills=new int[4],EngagedCrops=new int[4];
@@ -96,7 +101,7 @@ namespace FarmCuisine
         readonly CropPawn[] standby=new CropPawn[StandbyRows*StandbyColumns];
         readonly int[] outstanding;
         readonly bool[] cleared;
-        int spawnIndex,nextId,allySerial,enemySerial;
+        int spawnIndex,nextId,allySerial,enemySerial,attackSerial;
         float deathTail;
         double allyIntegral;
         public readonly List<CropPawn> Pawns=new();
@@ -158,11 +163,12 @@ namespace FarmCuisine
         {
             Pawns.Clear();
             Shots.Clear();
+            rearThreat=null;
             for(int i=0;i<outstanding.Length;i++)outstanding[i]=0;
             foreach(var entry in schedule)outstanding[entry.wave]++;
             Array.Clear(cleared,0,cleared.Length);
             Array.Clear(standby,0,standby.Length);
-            spawnIndex=nextId=allySerial=enemySerial=0;
+            spawnIndex=nextId=allySerial=enemySerial=attackSerial=0;
             Hp=rules.baseHP;
             Wave=Kills=AliveAllies=AliveEnemies=PeakAllies=BaseHits=0;
             Time=allyIntegral=frontIntegral=deathTail=FrontX=0;
@@ -243,6 +249,27 @@ namespace FarmCuisine
             PeakAllies=Math.Max(PeakAllies,AliveAllies);
             Emit("spawn",pawn.At,pawn);
             return true;
+        }
+
+        internal (CropPawn ally,CropPawn enemy) StartAttackProbe(int crop,int tier)
+        {
+            Reset();
+            if(!Deploy(crop,tier) || !Invade(2,0,LaneY,1,0))
+                throw new InvalidOperationException("Attack probe could not deploy its fixtures.");
+            var ally=Pawns[0];
+            var enemy=Pawns[1];
+            var center=new Vector2(5.6f,LaneY);
+            ally.At=ally.Next=ally.MoveGoal=center;
+            enemy.At=enemy.Next=enemy.MoveGoal=center+Vector2.right*(Reach(ally,enemy)-.08f);
+            if(crop==3 || crop==2 && tier==2)
+            {
+                if(!Invade(2,0,LaneY+.7f,1,0))
+                    throw new InvalidOperationException("Attack probe could not deploy its second target.");
+                var secondary=Pawns[Pawns.Count-1];
+                secondary.At=secondary.Next=secondary.MoveGoal=enemy.At+
+                    (crop==3?new Vector2(.78f,.95f):Vector2.right*1.20f);
+            }
+            return (ally,enemy);
         }
 
         bool Invade(int kind,int wave,float entryY,float attackScale,float splashRadius)
@@ -367,6 +394,10 @@ namespace FarmCuisine
             }
 
             index.Fill(Pawns,false);
+            rearThreat=null;
+            foreach(var intruder in Pawns)
+                if(IsRearIntruder(intruder) && (rearThreat==null || intruder.At.x<rearThreat.At.x))
+                    rearThreat=intruder;
             AdvanceBurn(now);
             AdvanceShots(dt,now);
             foreach(var pawn in Pawns)
@@ -393,6 +424,7 @@ namespace FarmCuisine
         void Plan(CropPawn pawn,float now,float dt)
         {
             pawn.Next=pawn.At;
+            pawn.Intent=Vector2.zero;
             if(now-pawn.SpawnAt<SpawnDuration)return;
             if(pawn.Pending)
             {
@@ -412,7 +444,8 @@ namespace FarmCuisine
             if(atVault || (target!=null && InReach(pawn,target)))
             {
                 pawn.MoveGoal=pawn.At;
-                pawn.FacingLeft=atVault || target.At.x<pawn.At.x;
+                pawn.ProgressTarget=0;
+                pawn.BypassUntil=0;
                 if(now+.0001f>=pawn.ReadyAt)BeginAttack(pawn,target,atVault,now);
                 return;
             }
@@ -426,6 +459,8 @@ namespace FarmCuisine
                 float y=Mathf.Lerp(LaneY+Mathf.Clamp(pawn.HomeY-LaneY,-1.25f,1.25f),pawn.HomeY,near);
                 goal=new Vector2(VaultX,y);
             }
+            else if(DefendsRear(pawn))
+                goal=new Vector2(rearThreat.At.x+1.35f,rearThreat.At.y);
             else
             {
                 goal=new Vector2(pawn.RallyX,pawn.HomeY);
@@ -437,16 +472,53 @@ namespace FarmCuisine
                 }
             }
 
+            if(target!=null)goal=ApproachGoal(pawn,target,goal,now);
+            else pawn.ProgressTarget=0;
             pawn.MoveGoal=Limit(goal,pawn.Enemy);
             var movement=pawn.MoveGoal-pawn.At;
-            if(movement.sqrMagnitude<.0225f)return;
+            if(movement.sqrMagnitude<(target==null?.0225f:.0049f))return;
             Vector2 travel=Vector2.ClampMagnitude(movement,pawn.Speed*dt);
-            if(Mathf.Abs(travel.x)>.001f)
-            {
+            if(Mathf.Abs(travel.x)>.001f && now>=pawn.BypassUntil)
                 travel=AvoidAhead(pawn,travel,pawn.MoveGoal,now);
-                pawn.FacingLeft=travel.x<0;
-            }
             pawn.Next=Limit(pawn.At+travel,pawn.Enemy);
+            pawn.Intent=pawn.Next-pawn.At;
+        }
+
+        Vector2 ApproachGoal(CropPawn pawn,CropPawn target,Vector2 goal,float now)
+        {
+            const float probeInterval=.58f;
+            if(pawn.ProgressTarget!=target.Id)
+            {
+                pawn.ProgressTarget=target.Id;
+                pawn.ProgressAnchor=pawn.At;
+                pawn.ProgressAt=now+probeInterval;
+                pawn.BypassUntil=0;
+            }
+            if(now<pawn.BypassUntil && (pawn.BypassGoal-pawn.At).sqrMagnitude>.055f)
+                return pawn.BypassGoal;
+            if(now<pawn.ProgressAt)return goal;
+            float progress=(pawn.At-pawn.ProgressAnchor).sqrMagnitude;
+            pawn.ProgressAnchor=pawn.At;
+            pawn.ProgressAt=now+probeInterval;
+            if(progress>=.0484f || (goal-pawn.At).sqrMagnitude<.09f)return goal;
+            Vector2 approach=Vector2.right*Mathf.Sign(target.At.x-pawn.At.x)*.38f;
+            Vector2 above=Limit(pawn.At+approach+Vector2.up*.60f,pawn.Enemy);
+            Vector2 below=Limit(pawn.At+approach-Vector2.up*.60f,pawn.Enemy);
+            pawn.BypassGoal=BypassScore(pawn,above,goal)>BypassScore(pawn,below,goal)?above:below;
+            pawn.BypassUntil=now+.54f;
+            return pawn.BypassGoal;
+        }
+
+        float BypassScore(CropPawn pawn,Vector2 point,Vector2 goal)
+        {
+            float score=(point-pawn.At).sqrMagnitude*.16f-Mathf.Abs(point.y-goal.y)*.08f;
+            foreach(var other in index.Around(point,1.50f))
+            {
+                if(other==pawn || other.Hp<=0)continue;
+                float gap=pawn.Radius+other.Radius+.21f;
+                score-=Mathf.Max(0,gap-(point-other.At).magnitude);
+            }
+            return score;
         }
 
         Vector2 AvoidAhead(CropPawn pawn,Vector2 travel,Vector2 goal,float now)
@@ -510,11 +582,19 @@ namespace FarmCuisine
             pawn.Target=null;
         }
 
+        static bool IsRearIntruder(CropPawn pawn)=>pawn.Enemy && pawn.Hp>0 && pawn.At.x<FriendlyX-.75f;
+
+        // Keep the right-side formation committed while central reserves cover a breached rally.
+        bool DefendsRear(CropPawn pawn)=>!pawn.Enemy && pawn.At.x<=FriendlyX+2 && rearThreat?.Hp>0;
+
+        bool ApproachesFromRight(CropPawn pawn,CropPawn target)=>pawn.Enemy || DefendsRear(pawn) && IsRearIntruder(target);
+
         void PickTarget(CropPawn pawn,float now)
         {
             float limit=Mathf.Max(pawn.Kind<=2&&!pawn.Enemy?3.55f:4.45f,pawn.Range+2.15f);
             float best=float.PositiveInfinity;
-            float forward=pawn.Enemy?-1:1;
+            bool defend=DefendsRear(pawn);
+            float forward=pawn.Enemy || defend?-1:1;
             CropPawn previous=pawn.Target,chosen=null;
             int bestSlot=-1;
             bool slot=UsesSlot(pawn);
@@ -522,7 +602,7 @@ namespace FarmCuisine
             pawn.PlanAt=now+.19f+(pawn.Id%7)*.019f;
             foreach(var target in index.Around(pawn.At,limit))
             {
-                if(target.Enemy==pawn.Enemy || target.Hp<=0)continue;
+                if(target.Enemy==pawn.Enemy || target.Hp<=0 || defend && !IsRearIntruder(target))continue;
                 var diff=target.At-pawn.At;
                 if(diff.sqrMagnitude>limit*limit || (!pawn.Enemy && target.At.x>ApproachX))continue;
                 bool inReach=InReach(pawn,target);
@@ -581,7 +661,7 @@ namespace FarmCuisine
 
         Vector2 ContactPoint(CropPawn pawn,CropPawn target,int slot)
         {
-            float sign=pawn.Enemy?1:-1;
+            float sign=ApproachesFromRight(pawn,target)?1:-1;
             float reach=pawn.Radius+target.Radius+pawn.Range*.76f;
             float angle=SlotAngles[slot];
             return Limit(target.At+new Vector2(sign*Mathf.Cos(angle),Mathf.Sin(angle))*reach,pawn.Enemy);
@@ -592,11 +672,13 @@ namespace FarmCuisine
             float delta=Mathf.Clamp((pawn.HomeY-target.At.y)*.48f,-1.58f,1.58f);
             float reach=Reach(pawn,target)*.86f;
             float x=Mathf.Sqrt(Mathf.Max(.25f,reach*reach-delta*delta));
-            return target.At+new Vector2(pawn.Enemy?x:-x,delta);
+            return target.At+new Vector2(ApproachesFromRight(pawn,target)?x:-x,delta);
         }
 
         void BeginAttack(CropPawn pawn,CropPawn target,bool atVault,float now)
         {
+            pawn.FacingLeft=atVault || target.At.x<pawn.At.x;
+            pawn.TurnTime=0;
             pawn.Aim=target;
             pawn.AimingAtBase=atVault;
             pawn.Pending=true;
@@ -609,6 +691,7 @@ namespace FarmCuisine
             pawn.ChargeOrigin=pawn.At;
             pawn.ChargeTravel=0;
             AttackStarts++;
+            pawn.AttackActionId=pawn.Kind==16?++nextId:1000000+ ++attackSerial;
             if(pawn.Kind==16)
             {
                 pawn.RearAttack=!atVault && pawn.BossAttacks++%2==1;
@@ -619,11 +702,13 @@ namespace FarmCuisine
                     pawn.ActiveWindup=rules.bossRearWindup;
                 }
                 pawn.WarningRadius=pawn.RearAttack?rules.bossRearRadius:pawn.Splash;
-                pawn.WarningId=++nextId;
+                pawn.WarningId=pawn.AttackActionId;
                 Emit(pawn.RearAttack?"telegraph_rear":"telegraph",pawn.WarningPoint,pawn,
                     radius:pawn.WarningRadius,origin:pawn.At,actionId:pawn.WarningId,
                     targetId:pawn.Aim?.Id??0,duration:pawn.ActiveWindup);
             }
+            Emit("attack_start",pawn.At,pawn,radius:pawn.Kind==16?pawn.WarningRadius:pawn.Splash,
+                origin:pawn.WarningPoint,actionId:pawn.AttackActionId,targetId:pawn.Aim?.Id??0,duration:pawn.ActiveWindup);
             pawn.ReadyAt=now+Mathf.Max(pawn.AttackSeconds,pawn.ActiveWindup+Recovery);
             if(pawn.Charging)
                 Emit("charge_ready",pawn.At,pawn,origin:target.At,targetId:target.Id);
@@ -681,6 +766,7 @@ namespace FarmCuisine
             if(pawn.Kind==16)
             {
                 string impact=pawn.RearAttack?"splash_rear":"splash";
+                AttackRelease(pawn,pawn.WarningPoint,pawn.Aim?.Id??0,pawn.WarningRadius);
                 Emit(impact,pawn.WarningPoint,pawn,radius:pawn.WarningRadius,origin:pawn.At,
                     actionId:pawn.WarningId,targetId:pawn.Aim?.Id??0);
                 bool hit=ApplyBossSplash(pawn,now);
@@ -688,58 +774,83 @@ namespace FarmCuisine
                 if(!pawn.AimingAtBase)
                 {
                     if(hit)AttackHits++;
+                    else AttackMiss(pawn,pawn.WarningPoint);
                     return;
                 }
             }
             if(pawn.AimingAtBase)
             {
-                if(!CanHitVault(pawn,.14f))return;
+                if(!CanHitVault(pawn,.14f))
+                {
+                    if(pawn.Kind==16)AttackMiss(pawn,pawn.WarningPoint);
+                    else CancelAttack(pawn);
+                    return;
+                }
+                if(pawn.Kind!=16)AttackRelease(pawn,new Vector2(VaultX,LaneY));
                 float before=Hp;
                 Hp=Mathf.Max(0,Hp-pawn.Damage);
                 BaseHits++;AttackHits++;
                 Emit("base",new Vector2(VaultX,LaneY),pawn,Mathf.RoundToInt(before-Hp),origin:pawn.At);
+                Emit("attack_hit",new Vector2(VaultX,LaneY),pawn,Mathf.RoundToInt(before-Hp),origin:pawn.At,
+                    actionId:pawn.AttackActionId,value:before-Hp);
                 return;
             }
             var target=pawn.Aim;
             if(target==null || !InReach(pawn,target,.09f))
             {
-                Emit("miss",pawn.At,pawn);
+                Emit("miss",pawn.At,pawn,actionId:pawn.AttackActionId,targetId:target?.Id??0);
+                CancelAttack(pawn);
                 return;
             }
             if(pawn.ProjectileSpeed>0)
             {
                 var start=pawn.At+new Vector2(pawn.FacingLeft?-.29f:.29f,.31f);
                 var direction=(target.At+Vector2.up*.31f-start).normalized;
-                var shot=new CropShot{Id=++nextId,At=start,Owner=pawn,Origin=start,Direction=direction,
+                var shot=new CropShot{Id=++nextId,ActionId=pawn.AttackActionId,AimId=target.Id,At=start,Owner=pawn,Origin=start,Direction=direction,
                     Remaining=Reach(pawn,target)+(pawn.Kind==8?1.32f:.3f),Damage=pawn.Damage,Piercing=pawn.Kind==8};
                 Shots.Add(shot);
-                Emit("ranged",start,pawn,origin:target.At,actionId:shot.Id,targetId:target.Id);
+                AttackRelease(pawn,start,target.Id);
+                Emit("ranged",start,pawn,origin:target.At,actionId:shot.ActionId,targetId:target.Id);
             }
             else if(pawn.Splash>0)
             {
                 Vector2 point=target.At;
-                Emit(pawn.Enemy?"shell_splash":"splash",point,pawn,radius:pawn.Splash,origin:pawn.At);
+                AttackRelease(pawn,point,target.Id,pawn.Splash);
+                Emit(pawn.Enemy?"shell_splash":"splash",point,pawn,radius:pawn.Splash,origin:pawn.At,
+                    actionId:pawn.AttackActionId,targetId:target.Id);
                 if(ApplySplash(pawn,point,now))AttackHits++;
+                else AttackMiss(pawn,point);
             }
             else
             {
                 AttackHits++;
+                AttackRelease(pawn,target.At,target.Id);
                 bool charged=pawn.Kind==5 && pawn.SpecialReady && pawn.Charging && pawn.ChargeTravel>.045f;
                 if(charged)
                 {
                     pawn.SpecialReady=false;
                     float ordinary=Mathf.Min(target.Hp,Mathf.Max(1,pawn.Damage-target.Armor));
-                    float actual=Damage(target,pawn.Damage*rules.chargeMultiplier,pawn,now);
+                    float actual=Damage(target,pawn.Damage*rules.chargeMultiplier,pawn,now,actionId:pawn.AttackActionId);
                     AbilityUses[1]++;AbilityContribution[1]+=Mathf.Max(0,actual-ordinary);
-                    Emit("charge",target.At,pawn,Mathf.RoundToInt(actual),origin:pawn.ChargeOrigin,targetId:target.Id);
+                    Emit("charge",target.At,pawn,Mathf.RoundToInt(actual),origin:pawn.ChargeOrigin,
+                        actionId:pawn.AttackActionId,targetId:target.Id);
                 }
                 else
                 {
-                    Emit("melee",target.At,pawn,origin:pawn.At);
-                    Damage(target,pawn.Damage,pawn,now);
+                    Emit("melee",target.At,pawn,origin:pawn.At,actionId:pawn.AttackActionId,targetId:target.Id);
+                    Damage(target,pawn.Damage,pawn,now,actionId:pawn.AttackActionId);
                 }
             }
         }
+
+        void AttackRelease(CropPawn pawn,Vector2 at,int targetId=0,float radius=0) =>
+            Emit("attack_release",at,pawn,radius:radius,origin:pawn.At,actionId:pawn.AttackActionId,targetId:targetId);
+
+        void CancelAttack(CropPawn pawn) =>
+            Emit("attack_cancel",pawn.At,pawn,origin:pawn.WarningPoint,actionId:pawn.AttackActionId,targetId:pawn.Aim?.Id??0);
+
+        void AttackMiss(CropPawn pawn,Vector2 at) =>
+            Emit("attack_miss",at,pawn,origin:pawn.At,actionId:pawn.AttackActionId,targetId:pawn.Aim?.Id??0);
 
         bool ApplyBossSplash(CropPawn boss,float now)
         {
@@ -750,7 +861,7 @@ namespace FarmCuisine
                 if(victim.Enemy || victim.Hp<=0)continue;
                 float distance=(victim.At-boss.WarningPoint).magnitude;
                 if(distance>boss.WarningRadius)continue;
-                float applied=Damage(victim,damage*Mathf.Lerp(1,.72f,distance/boss.WarningRadius),boss,now);
+                float applied=Damage(victim,damage*Mathf.Lerp(1,.72f,distance/boss.WarningRadius),boss,now,actionId:boss.AttackActionId);
                 if(applied<=0)continue;
                 hit=true;
                 Emit("boss_hit",victim.At,boss,Mathf.RoundToInt(applied),radius:boss.WarningRadius,
@@ -778,17 +889,20 @@ namespace FarmCuisine
                 float distance=(victim.At-point).magnitude;
                 if(distance>radius)continue;
                 float mul=Mathf.Lerp(1,.72f,distance/radius);
-                float dealt=Damage(victim,source.Damage*mul,source,now);
+                float dealt=Damage(victim,source.Damage*mul,source,now,actionId:source.AttackActionId);
                 if(dealt>0){hit=true;targets++;totalDamage+=dealt;}
                 if(source.Kind!=11 || victim.Hp<=0 || rules.burnSeconds<=0 || rules.burnDps<=0)continue;
-                if(victim.BurnOwner==null)
+                bool ignite=victim.BurnOwner==null;
+                if(ignite)
                 {
                     victim.BurnTick=now+1;
                     AbilityUses[3]++;
-                    Emit("ignite",victim.At,source,origin:point,targetId:victim.Id);
                 }
                 victim.BurnOwner=source;
                 victim.BurnUntil=now+rules.burnSeconds;
+                victim.BurnActionId=source.AttackActionId;
+                Emit(ignite?"ignite":"burn_refresh",victim.At,source,origin:source.At,actionId:victim.BurnActionId,
+                    targetId:victim.Id,duration:rules.burnSeconds);
             }
             if(!source.Enemy && source.Kind/3==3 && targets>1)
             {
@@ -806,7 +920,7 @@ namespace FarmCuisine
                 if(victim.Hp<=0 || source==null)continue;
                 if(victim.BurnTick>victim.BurnUntil+.0001f)
                 {
-                    if(now>victim.BurnUntil)victim.BurnOwner=null;
+                    if(now>victim.BurnUntil)ClearBurn(victim);
                     continue;
                 }
                 if(now+.0001f<victim.BurnTick)continue;
@@ -814,8 +928,17 @@ namespace FarmCuisine
                 float actual=Damage(victim,rules.burnDps,source,now,ignoreArmor:true);
                 if(actual<=0)continue;
                 AbilityContribution[3]+=actual;
-                Emit("burn",victim.At,source,Mathf.RoundToInt(actual),origin:source.At,targetId:victim.Id);
+                Emit("burn",victim.At,source,Mathf.RoundToInt(actual),origin:source.At,
+                    actionId:victim.BurnActionId,targetId:victim.Id,value:actual);
             }
+        }
+
+        void ClearBurn(CropPawn victim)
+        {
+            if(victim.BurnOwner==null)return;
+            var owner=victim.BurnOwner;
+            victim.BurnOwner=null;
+            Emit("burn_end",victim.At,owner,origin:owner.At,actionId:victim.BurnActionId,targetId:victim.Id);
         }
 
         static float Intercept(Vector2 at,Vector2 heading,Vector2 center,float radius)
@@ -849,9 +972,9 @@ namespace FarmCuisine
                     shot.Remaining-=distance;
                     if(shot.FirstHit==null)AttackHits++;
                     var key=shot.FirstHit==null?"impact":"pierce";
-                    float applied=Damage(target,shot.Damage,shot.Owner,now);
+                    float applied=Damage(target,shot.Damage,shot.Owner,now,actionId:shot.ActionId,attackOrigin:shot.Origin);
                     if(key=="pierce"){AbilityUses[2]++;AbilityContribution[2]+=applied;}
-                    Emit(key,shot.At,shot.Owner,Mathf.RoundToInt(applied),origin:shot.Origin,actionId:shot.Id,targetId:target.Id);
+                    Emit(key,shot.At,shot.Owner,Mathf.RoundToInt(applied),origin:shot.Origin,actionId:shot.ActionId,targetId:target.Id);
                     if(shot.Piercing && shot.FirstHit==null && shot.Remaining>.05f)
                     {
                         shot.FirstHit=target;
@@ -864,12 +987,18 @@ namespace FarmCuisine
                 {
                     shot.At+=shot.Direction*step;
                     shot.Remaining-=step;
-                    if(shot.Remaining<=.001f)Shots.RemoveAt(i);
+                    if(shot.Remaining<=.001f)
+                    {
+                        if(shot.FirstHit==null)Emit("attack_miss",shot.At,shot.Owner,origin:shot.Origin,
+                            actionId:shot.ActionId,targetId:shot.AimId);
+                        Shots.RemoveAt(i);
+                    }
                 }
             }
         }
 
-        float Damage(CropPawn victim,float nominal,CropPawn source,float now,bool ignoreArmor=false)
+        float Damage(CropPawn victim,float nominal,CropPawn source,float now,bool ignoreArmor=false,
+                     int actionId=0,Vector2? attackOrigin=null)
         {
             if(victim.Hp<=0 || nominal<=0)return 0;
             if(FirstContact<0)FirstContact=Time;
@@ -913,10 +1042,13 @@ namespace FarmCuisine
                 if(crop==1 && victim.Kind==13)CarrotRaiderDamage+=damage;
             }
             if(!victim.Enemy)DamageTaken[victim.Kind/3]+=damage;
+            if(actionId>0)Emit("attack_hit",victim.At,source,Mathf.RoundToInt(damage),origin:attackOrigin??source.At,
+                actionId:actionId,targetId:victim.Id,value:damage);
             Emit("hit",victim.At,victim,Mathf.RoundToInt(damage),origin:source.At);
             if(victim.Hp>0)return damage;
+            if(victim.Pending)CancelAttack(victim);
             victim.Pending=false;
-            victim.BurnOwner=null;
+            ClearBurn(victim);
             victim.DeathAt=now;
             victim.State="death";
             victim.Pose=0;
@@ -980,7 +1112,10 @@ namespace FarmCuisine
             foreach(var pawn in Pawns)
             {
                 if(pawn.Hp<=0)continue;
-                bool moving=(pawn.Next-pawn.At).sqrMagnitude>.00005f;
+                Vector2 actual=pawn.Next-pawn.At;
+                bool moving=actual.sqrMagnitude>.00005f && pawn.Intent.sqrMagnitude>.00005f &&
+                    Vector2.Dot(actual,pawn.Intent)>0;
+                UpdateFacing(pawn,actual,moving,now,dt);
                 pawn.At=pawn.Next;
                 if(!pawn.Enemy)front=Mathf.Max(front,pawn.At.x);
                 if(moving)pawn.WalkTime+=dt;
@@ -988,6 +1123,21 @@ namespace FarmCuisine
             }
             FrontX=front;
             SettleDead(now);
+        }
+
+        static void UpdateFacing(CropPawn pawn,Vector2 actual,bool moving,float now,float dt)
+        {
+            bool left=actual.x<0;
+            if(!moving || now-pawn.AttackAt<pawn.ActiveWindup+Recovery ||
+               Mathf.Abs(actual.x)<.30f*dt || actual.x*pawn.Intent.x<=0 || left==pawn.FacingLeft)
+            {
+                pawn.TurnTime=0;
+                return;
+            }
+            pawn.TurnTime+=dt;
+            if(pawn.TurnTime<.10f)return;
+            pawn.FacingLeft=left;
+            pawn.TurnTime=0;
         }
 
         static void ChoosePose(CropPawn pawn,float now,bool moving)
@@ -1043,8 +1193,16 @@ namespace FarmCuisine
         {
             Won=won;
             Lost=!won;
+            foreach(var shot in Shots)
+                if(shot.FirstHit==null)Emit("attack_cancel",shot.At,shot.Owner,origin:shot.Origin,
+                    actionId:shot.ActionId,targetId:shot.AimId);
             Shots.Clear();
-            foreach(var pawn in Pawns)CancelWarning(pawn);
+            foreach(var pawn in Pawns)
+            {
+                if(pawn.Pending)CancelAttack(pawn);
+                ClearBurn(pawn);
+                CancelWarning(pawn);
+            }
             StopWard();
             wardCooldownUntil=0;
             cue?.Invoke(new BattleCue(won?"victory":"defeat",new Vector2(VaultX,LaneY),amount:Kills));

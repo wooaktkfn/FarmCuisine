@@ -12,6 +12,20 @@ namespace FarmCuisine
         internal string BlockReason;
     }
 
+    public readonly struct CropSale
+    {
+        public readonly int Kind, Tier, Investment, Refund;
+        public readonly double LostProgress;
+        public readonly bool WasWaiting;
+
+        internal CropSale(CropPlot cell,int refundPercent)
+        {
+            Kind=cell.Kind; Tier=cell.Tier; Investment=cell.Investment;
+            Refund=Investment*Math.Clamp(refundPercent,0,100)/100;
+            LostProgress=cell.Progress; WasWaiting=cell.Waiting;
+        }
+    }
+
     public readonly struct CropReplacement
     {
         public readonly int PreviousKind, PreviousTier, NewTier, Cost, Refund;
@@ -118,6 +132,27 @@ namespace FarmCuisine
             cell.Tier++;
             cell.Investment+=cost;
             EconomyObserved?.Invoke("GROW",i,cost,0,0);
+            return true;
+        }
+
+        public bool TryQuoteSale(int i,out CropSale sale)
+        {
+            sale=default;
+            if(!CanManage(i))return false;
+            sale=new CropSale(Cells[i],rules.saleRefundPercent);
+            return true;
+        }
+
+        public bool TrySell(int i,out CropSale sale)
+        {
+            if(!TryQuoteSale(i,out sale))return false;
+            var cell=Cells[i];
+            if(cell.Waiting)JobObserved?.Invoke("CANCELLED",i,cell,"SOLD");
+            cell.Kind=-1; cell.Tier=0; cell.Investment=0;
+            cell.Paused=false; cell.Priority=false;
+            ResetProduction(cell);
+            Leaf+=sale.Refund; Refunded+=sale.Refund;
+            EconomyObserved?.Invoke("SELL",i,0,sale.Refund,sale.LostProgress);
             return true;
         }
 

@@ -41,7 +41,31 @@ class PlotChecks
         Check(!plots.Plant(2,0),"results stop planting");
         VerifyManagement();
         VerifyJobObservations();
-        Console.WriteLine("Plot economy, proportional growth, locks, exchange, pause and fair deployment pass");
+        VerifySale();
+        Console.WriteLine("Plot economy, proportional growth, locks, exact sale and fair deployment pass");
+    }
+
+    static void VerifySale()
+    {
+        var rules=new CropRules{initial=100,saleRefundPercent=40,crops=new[]{new CropType{cost=new[]{24,31,43},stages=Stages()}}};
+        var plots=new CropPlots(rules);
+        var jobs=new System.Collections.Generic.List<string>();
+        plots.JobObserved+=(action,slot,cell,reason)=>jobs.Add($"{action}:{slot}:{cell.ReadyOrder}:{reason}");
+        Check(!plots.TrySell(0,out _),"preparation cannot sell");
+        plots.Start();
+        Check(!plots.TrySell(4,out _) && !plots.TrySell(0,out _),"locked and empty sale rejected");
+        Check(plots.Plant(0,0) && plots.Grow(0),"55 leaves invested");
+        plots.Tick(10,(i,c,t)=>false,()=>"ALLY_CAP");
+        Check(plots.TryQuoteSale(0,out var quote) && quote.Refund==22 && quote.WasWaiting && quote.Investment==55 && plots.Leaf==45,
+            "quote is exact and read only");
+        Check(plots.TrySell(0,out var sale) && sale.Refund==22 && plots.Leaf==67,"exact refund");
+        Check(jobs.Count==3 && jobs[2]=="CANCELLED:0:1:SOLD","ready job ends once");
+        Check(!plots.TrySell(0,out _) && plots.Refunded==22,"repeated sale cannot create leaves");
+        Check(plots.Plant(0,0) && !plots.Cells[0].Waiting && plots.Cells[0].Progress==0 && plots.Cells[0].Tier==0,
+            "replant starts a fresh seed and job");
+        Check(plots.Leaf==rules.initial+plots.Earned+plots.Refunded-plots.Spent,"sale/replant ledger balances");
+        plots.Finish();
+        Check(!plots.TrySell(0,out _),"result cannot sell");
     }
 
     static void VerifyJobObservations()

@@ -2,52 +2,59 @@ using System;
 
 namespace FarmCuisine
 {
-    // Observation-only policy shared by the replay input driver and the standalone balance probe.
+    // Observes play state and proposes actions, leaving validation to the receiving input path.
     public sealed class CropPolicy
     {
         public readonly string Name;
         public readonly int Variant;
-        public readonly double Interval;
+        public readonly double Interval, FirstDecision;
         readonly int[] scheme;
         readonly double[] touched=new double[8];
-        bool rotated, priority;
-        int responseBed=-1;
+        bool rotated;
+        int responseBed=-1, growthCount;
+        bool Novice=>Name.StartsWith("novice",StringComparison.Ordinal) || Name=="guided";
 
         public CropPolicy(string name,int variant=0)
         {
-            Name=name;Variant=variant;
-            Interval=variant==0?.47:variant==1?.78:1.23;
+            Name=name;
+            Variant=variant;
+            Interval=Novice ? variant==0?3.25:variant==1?5:7.5 : variant==0?.47:variant==1?.78:1.23;
+            FirstDecision=Novice?6+variant*1.75:0;
             scheme=name switch {
                 "line"=>new[]{0,2,0,2,0,2,2,3},
                 "rush"=>new[]{1,1,3,2,1,3,2,3},
                 "focus"=>new[]{0,1,2,3,3,3,0,1},
                 "adapt" or "adapt-only" or "adapt-static"=>new[]{0,1,2,3,0,2,3,1},
+                "novice" or "novice-static"=>new[]{0,1,2,0,3,2,0,3},
+                "novice2"=>new[]{1,0,1,2,3,0,2,3},
                 "carrot"=>new[]{1,1,1,1,1,1,1,1},
                 "wheat"=>new[]{2,2,2,2,2,2,2,2},
                 _=>new[]{0,1,2,3,0,1,2,3}
             };
             Reset();
         }
+
         public void Reset()
         {
             Array.Fill(touched,-100d);
-            rotated=priority=false;
+            rotated=false;
             responseBed=-1;
+            growthCount=0;
         }
+
         public void Did(int cell,int order,double now)
         {
             if(order>=0 && order<=4 || order>=10)touched[cell]=now;
             if(order>=10){rotated=true;responseBed=cell;}
-            if(order==5)priority=true;
+            if(order==4)growthCount++;
         }
 
-        // The UI and replay both use this public 25-second warning window.
         public static CropWave VisibleForecast(CropRules rules,int wave,double now)
         {
             if(wave<0 || wave>=rules.waves.Length)return null;
             var next=rules.waves[wave];
             double seconds=next.at-now;
-            return seconds>=0 && seconds<=25?next:null;
+            return seconds>=0 && seconds<=35?next:null;
         }
 
         public static bool PackThreat(CropWave next)
@@ -59,41 +66,39 @@ namespace FarmCuisine
                 total+=group.count;
                 if(group.enemy==3)packs+=group.count;
             }
-            return packs>=12 && packs*5>=total*2;
+            return packs>=6 && packs*5>=total*2;
         }
 
         public (int cell,int order) Plan(CropRules rules,CropPlots plots,int wave,double now)
         {
+            if(now<FirstDecision)return (-1,-1);
             var cells=plots.Cells;
             int leaf=plots.Leaf;
-            // Order 0..3 = sow, 4 = grow, 5 = priority, 6 = pause/resume, 10..13 = replace.
             if(Name=="focus" && cells[0].Kind==0 && cells[0].Tier==0 && leaf>=rules.crops[0].cost[1])
                 return (0,4);
 
-            if((Name=="adapt" || Name=="adapt-only") && wave>=3 && !rotated && PackThreat(VisibleForecast(rules,wave,now)))
+            // Orders 10–13 identify a sale followed by a fresh sow of that crop.
+            bool react=Name=="novice" && now>=76 && wave>=2 ||
+                (Name=="adapt" || Name=="adapt-only") && wave>=3 && PackThreat(VisibleForecast(rules,wave,now));
+            if(!rotated && react)
             {
                 int chosen=-1;
                 for(int i=0;i<plots.ActiveCount;i++)
                 {
                     var p=cells[i];
-                    if(p.Kind!=1 || p.Paused || p.Waiting || p.Progress>.68 ||
-                       !plots.TryQuote(i,3,out var quote) ||
-                       leaf<quote.Net+(quote.NewTier==0?rules.crops[3].cost[1]:0))continue;
+                    bool responsePlot=Name=="novice"?i==3 && p.Kind==0:p.Kind==1;
+                    if(!responsePlot || p.Progress>.70 || !plots.TryQuoteSale(i,out var quote) ||
+                        leaf+quote.Refund<rules.crops[3].cost[0])continue;
                     if(chosen<0 || p.Tier<cells[chosen].Tier ||
-                       p.Tier==cells[chosen].Tier && p.Progress<cells[chosen].Progress)chosen=i;
+                        p.Tier==cells[chosen].Tier && p.Progress<cells[chosen].Progress)chosen=i;
                 }
                 if(chosen>=0)return (chosen,13);
             }
-            if(Name=="adapt" && responseBed>=0 && !priority && cells[responseBed].Waiting)return (responseBed,5);
 
-            if(Name=="focus" && now>42 && wave<=2 && cells[0].Tier==1 &&
-               now-touched[0]>=11 && leaf>=rules.crops[0].cost[2]+(Variant==2?10:0))
-                return (0,4);
-
-            for(int i=0;i<8;i++)
+            for(int i=0;i<plots.ActiveCount;i++)
             {
-                if(!plots.IsAvailable(i) || cells[i].Kind>=0)continue;
-                int crop=scheme[i];
+                if(cells[i].Kind>=0)continue;
+                int crop=responseBed==i?3:scheme[i];
                 if(leaf>=rules.crops[crop].cost[0])return (i,crop);
                 break;
             }
@@ -105,9 +110,10 @@ namespace FarmCuisine
             {
                 int i=(j+start)%8;
                 var p=cells[i];
-                if(p.Kind<0 || p.Tier>=2 || p.Paused)continue;
+                if(p.Kind<0 || p.Tier>=2)continue;
                 var crop=rules.crops[p.Kind];
-                if(now-touched[i]<crop.stages[p.Tier].produceSeconds+1 || leaf<crop.cost[p.Tier+1])continue;
+                double delay=Novice && growthCount==0?10+Variant*4:0;
+                if(now-touched[i]<crop.stages[p.Tier].produceSeconds+1+delay || leaf<crop.cost[p.Tier+1])continue;
                 float score=(1-p.Tier)*5f-j*.22f;
                 if(Name=="line" && p.Kind==2 || Name=="rush" && p.Kind==3 || Name=="focus" && i==0)score+=3.2f;
                 if(i==responseBed)score+=3;

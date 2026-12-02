@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 using FarmCuisine;
 using UnityEngine;
@@ -11,11 +12,15 @@ const float dt=1f/60;
 if(args.Length<2)
     throw new ArgumentException("Pass the rules JSON and a source label.");
 var options=new JsonSerializerOptions{IncludeFields=true,PropertyNameCaseInsensitive=true,WriteIndented=true};
+string ruleText=File.ReadAllText(args[0]);
+string rulesSha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(args[0]))).ToLowerInvariant();
+using var trace=args.Length>2?File.CreateText(args[2]):null;
 
 var records=new List<object>();
-foreach(int count in new[]{16,40})
+foreach(int count in new[]{16,20,40})
 {
-    var rule=JsonSerializer.Deserialize<CropRules>(File.ReadAllText(args[0]),options);
+    var rule=JsonSerializer.Deserialize<CropRules>(ruleText,options);
+    rule.cap=count;
     rule.waves=new[]{new CropWave {at=1.5f,name="Density diagnostic",
         groups=new[]{
             new CropGroup {enemy=0,count=count/2,interval=.08f},
@@ -40,6 +45,10 @@ foreach(int count in new[]{16,40})
     var firstHit=new Dictionary<int,int>();
     var laterHits=new HashSet<int>();
     var lastBurn=new Dictionary<int,int>();
+    var begun=new HashSet<int>();
+    var released=new HashSet<int>();
+    var closed=new HashSet<int>();
+    var attackVictims=new HashSet<(int action,int target)>();
 #endif
     var sim=new CropCombat(rule,cue=>{
         switch(cue.Key)
@@ -57,6 +66,25 @@ foreach(int count in new[]{16,40})
 #if !BASELINE07
         switch(cue.Key)
         {
+            case "attack_start":
+                if(cue.ActionId<=0 || cue.Duration<=0 || !begun.Add(cue.ActionId))
+                    throw new InvalidOperationException("Invalid or repeated attack windup.");
+                break;
+            case "attack_release":
+                if(!begun.Contains(cue.ActionId) || closed.Contains(cue.ActionId) || !released.Add(cue.ActionId))
+                    throw new InvalidOperationException("Attack released without one live windup.");
+                break;
+            case "attack_hit":
+                if(!released.Contains(cue.ActionId) || closed.Contains(cue.ActionId) || cue.Value<=0 ||
+                   !attackVictims.Add((cue.ActionId,cue.TargetId)))
+                    throw new InvalidOperationException("Attack damaged the same target twice or hit before release.");
+                break;
+            case "attack_cancel":
+            case "attack_miss":
+                if(!begun.Contains(cue.ActionId) || !closed.Add(cue.ActionId) ||
+                   cue.Key=="attack_miss" && !released.Contains(cue.ActionId))
+                    throw new InvalidOperationException("Attack ended without its matching action.");
+                break;
             case "shield":
                 if(!shields.Add(cue.UnitId))throw new InvalidOperationException("Repeated one-use shield");
                 break;
@@ -91,6 +119,8 @@ foreach(int count in new[]{16,40})
     long engagedObservations=0,unitObservations=0,attackPoseSamples=0,stationaryPressured=0,reversals=0;
     int longestStall=0;
     var motion=new Dictionary<int,(Vector2 at,Vector2 delta,int still)>();
+    var observedMotion=new Dictionary<int,ApproachObservation>();
+    int facingJitterEpisodes=0,blockedApproachEpisodes=0,maxBlockedTicks=0,targetChanges=0,slotChanges=0;
     int targetAttackStarts=-1,targetAttackHits=-1,slotWait=-1,spawnWait=-1;
     float widest=0,furthestAlly=0;
     int peak=0,maxStreak=0,deploy=0;
@@ -119,6 +149,53 @@ foreach(int count in new[]{16,40})
             if(engaged && old.delta.sqrMagnitude>.01f*.01f && delta.sqrMagnitude>.01f*.01f &&
                Vector2.Dot(delta,old.delta)<-.70f*delta.magnitude*old.delta.magnitude)reversals++;
             motion[a.Id]=(a.At,delta,still);
+#if !BASELINE07
+            if(!observedMotion.TryGetValue(a.Id,out var observed))
+            {
+                observed=new ApproachObservation {FacingLeft=a.FacingLeft};
+                observedMotion.Add(a.Id,observed);
+            }
+            int target=a.Target?.Id??0;
+            if(target!=observed.Target)targetChanges++;
+            if(a.Slot!=observed.Slot)slotChanges++;
+            observed.Target=target;observed.Slot=a.Slot;
+            bool freeMove=a.State is "move" or "idle";
+            if(!freeMove)
+            {
+                observed.Flips.Clear();
+                observed.Jitter=false;
+            }
+            else if(observed.FreeMove && observed.FacingLeft!=a.FacingLeft)
+            {
+                observed.Flips.Enqueue((tick,a.At.x));
+                while(observed.Flips.Count>0 && tick-observed.Flips.Peek().tick>60)observed.Flips.Dequeue();
+                bool jitter=observed.Flips.Count>=3 && Math.Abs(a.At.x-observed.Flips.Peek().x)<.15f;
+                if(jitter && !observed.Jitter)
+                {
+                    facingJitterEpisodes++;
+                    trace?.WriteLine($"JITTER team={count} tick={tick} id={a.Id} target={target} slot={a.Slot} x={a.At.x:R} dx={delta.x:R}");
+                }
+                observed.Jitter=jitter;
+            }
+            observed.FreeMove=freeMove;
+            observed.FacingLeft=a.FacingLeft;
+            bool approaching=engaged && freeMove && target!=0 && (a.MoveGoal-a.At).sqrMagnitude>.09f;
+            if(!approaching || observed.BlockedAt<0 || (a.At-observed.Anchor).sqrMagnitude>=.0256f)
+            {
+                observed.Anchor=a.At;
+                observed.BlockedAt=approaching?tick:-1;
+            }
+            if(observed.BlockedAt>=0)
+            {
+                int blocked=tick-observed.BlockedAt;
+                maxBlockedTicks=Math.Max(maxBlockedTicks,blocked);
+                if(blocked==120)
+                {
+                    blockedApproachEpisodes++;
+                    trace?.WriteLine($"BLOCKED team={count} tick={tick} id={a.Id} target={target} slot={a.Slot} at={a.At.x:R}/{a.At.y:R} goal={a.MoveGoal.x:R}/{a.MoveGoal.y:R} dx={delta.x:R} dy={delta.y:R}");
+                }
+            }
+#endif
             unitObservations++;
         }
         for(int a=0;a<live.Length;a++)
@@ -155,7 +232,7 @@ foreach(int count in new[]{16,40})
         throw new InvalidOperationException("A mature skill failed to have a real outcome");
 #endif
     object record=new {
-        source=args[1], teamSize=count,
+        source=args[1], rulesSha256, tickHz=60, teamSize=count,
         maxConcurrent=peak, durationSeconds=Math.Round(sim.Time,3),
         actualFrontX=Math.Round(furthestAlly,3), spreadY=Math.Round(widest,3),
         severeThreshold=.65,nearDistanceThreshold=1.25,persistentTicks=18,
@@ -166,6 +243,7 @@ foreach(int count in new[]{16,40})
         attacks,engagedObservations,attackPosePct=Percent(attackPoseSamples,engagedObservations),
         stationaryUnderPressurePct=Percent(stationaryPressured,engagedObservations),longestStallSeconds=longestStall/60.0,
         abruptReversalObservations=reversals,slotWait,spawnWait,targetAttackStarts,targetAttackHits,
+        facingJitterEpisodes,blockedApproachEpisodes,maxBlockedSeconds=maxBlockedTicks/60.0,targetChanges,slotChanges,
         pressureProximityPct=Percent(engagedObservations,unitObservations),
         uniqueRewards=paid.Count, abilities=powerUses, spawnXs=new{min=xMin,max=xMax}
     };
@@ -175,5 +253,13 @@ foreach(int count in new[]{16,40})
 Console.WriteLine(JsonSerializer.Serialize(records,options));
 
 static double Percent(long total,long samples)=>samples==0?0:Math.Round(total*100.0/samples,3);
+
+sealed class ApproachObservation
+{
+    public readonly Queue<(int tick,float x)> Flips=new();
+    public Vector2 Anchor;
+    public bool FacingLeft,FreeMove,Jitter;
+    public int Target,Slot=-1,BlockedAt=-1;
+}
 
 
